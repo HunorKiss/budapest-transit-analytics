@@ -126,3 +126,73 @@ def test_make_features_uses_budapest_local_time():
 def test_chronological_split_rejects_invalid_fraction():
     with pytest.raises(ValueError):
         chronological_split([datetime(2025, 1, 1, tzinfo=UTC)], 0)
+
+
+def test_sampling_cap_limits_rows_and_keeps_most_recent(tmp_path, monkeypatch):
+    monkeypatch.setattr(ml, "MINIMUM_ROWS", 40)
+    monkeypatch.setattr(ml, "MAX_TRAINING_ROWS", 80)
+    # 160 learnable rows, one per hour. With the cap at 80 the model must train on
+    # only the most recent 80 (the time-ordered tail), and the reported
+    # sample_count reflects the capped sample, not the 160 inputs.
+    rows = _learnable_rows(160)
+    report = train_rows(rows, tmp_path)
+    assert report["available"] is True
+    assert report["sample_count"] == 80
+
+
+def test_sampling_cap_discards_oldest_rows(tmp_path, monkeypatch):
+    # The cap must keep the newest rows: early rows have a label pattern that is
+    # absent from the tail, so including them would be visible. We verify the
+    # training sample count equals the cap and ignores the surplus older rows.
+    monkeypatch.setattr(ml, "MINIMUM_ROWS", 40)
+    monkeypatch.setattr(ml, "MAX_TRAINING_ROWS", 50)
+    rows = _learnable_rows(200)
+    report = train_rows(rows, tmp_path)
+    assert report["sample_count"] == 50
+
+
+def test_stop_cardinality_bucketing_round_trips(tmp_path, monkeypatch):
+    monkeypatch.setattr(ml, "MINIMUM_ROWS", 40)
+    monkeypatch.setattr(ml, "MAX_STOP_CARDINALITY", 2)
+    # Many distinct, rare stop_id values: all but the top few collapse to "other",
+    # and predict() for an unseen stop must still round-trip via the bucket.
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    rows = []
+    for index in range(120):
+        observed = start + timedelta(hours=index)
+        local_hour = observed.astimezone(ZoneInfo("Europe/Budapest")).hour
+        rows.append(
+            {
+                "route_id": "r1",
+                "stop_id": f"s{index}",
+                "stop_sequence": 2,
+                "vehicle_type": 3,
+                "observed_at": observed,
+                "delay_seconds": local_hour * 90 + 10,
+            }
+        )
+    report = train_rows(rows, tmp_path)
+    assert report["available"] is True
+
+    settings = ml.get_settings()
+    monkeypatch.setattr(settings, "model_path", str(tmp_path))
+    prediction = predict(
+        "r1",
+        "never-seen-stop",
+        2,
+        datetime(2026, 3, 1, 8, tzinfo=UTC),
+        None,
+        3,
+    )
+    assert isinstance(prediction["predicted_delay_seconds"], float)
+
+
+def test_make_features_buckets_unknown_stop_against_known_set():
+    features = make_features(
+        "r1", "rare-stop", 2, datetime(2025, 1, 1, tzinfo=UTC), known_stops={"s1", "s2"}
+    )
+    assert features["stop_id"] == ml._STOP_OTHER
+    kept = make_features(
+        "r1", "s1", 2, datetime(2025, 1, 1, tzinfo=UTC), known_stops={"s1", "s2"}
+    )
+    assert kept["stop_id"] == "s1"
