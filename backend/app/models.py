@@ -1,6 +1,18 @@
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, Float, Index, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -82,19 +94,57 @@ class VehiclePosition(Base):
     ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
-class DelayObservation(Base):
-    __tablename__ = "delay_observations"
-    __table_args__ = (Index("ix_delay_observations_time", "observed_at"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    trip_id: Mapped[str | None] = mapped_column(String(120))
+class DelayEvent(Base):
+    """One stop event of one trip on one service day, upserted as the feed refines it."""
+
+    __tablename__ = "delay_events"
+    __table_args__ = (
+        Index("ix_delay_events_local", "local_date", "vehicle_type", "local_hour"),
+        Index("ix_delay_events_stop", "stop_id", "local_date"),
+        Index(
+            "ix_delay_events_pending",
+            "event_timestamp",
+            postgresql_where=text("NOT occurred"),
+            sqlite_where=text("NOT occurred"),
+        ),
+        {"postgresql_partition_by": "RANGE (service_date)"},
+    )
+
+    service_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    trip_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    stop_sequence: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     route_id: Mapped[str | None] = mapped_column(String(100))
     stop_id: Mapped[str | None] = mapped_column(String(100))
-    stop_sequence: Mapped[int | None] = mapped_column(Integer)
-    delay_seconds: Mapped[int | None] = mapped_column(Integer)
+    vehicle_type: Mapped[int | None] = mapped_column(SmallInteger)
+    delay_seconds: Mapped[int] = mapped_column(Integer)
     event_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     scheduled_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    source: Mapped[str] = mapped_column(String(40), default="gtfs-realtime")
+    first_observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    update_count: Mapped[int] = mapped_column(Integer, default=1)
+    occurred: Mapped[bool] = mapped_column(Boolean, default=False)
+    local_date: Mapped[date] = mapped_column(Date)
+    local_hour: Mapped[int] = mapped_column(SmallInteger)
+    local_weekday: Mapped[int] = mapped_column(SmallInteger)
+
+
+class DelayRollup(Base):
+    """Hourly aggregate of occurred delay events; outlives the event partitions."""
+
+    __tablename__ = "delay_rollup_hourly"
+
+    local_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    local_hour: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    route_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    vehicle_type: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    local_weekday: Mapped[int] = mapped_column(SmallInteger)
+    sample_count: Mapped[int] = mapped_column(Integer)
+    delay_sum: Mapped[int] = mapped_column(BigInteger)
+    delay_max: Mapped[int] = mapped_column(Integer)
+    delay_min: Mapped[int] = mapped_column(Integer)
+    on_time_count: Mapped[int] = mapped_column(Integer)
+    delayed_count: Mapped[int] = mapped_column(Integer)
+    median_seconds: Mapped[float | None] = mapped_column(Float)
 
 
 class WeatherObservation(Base):

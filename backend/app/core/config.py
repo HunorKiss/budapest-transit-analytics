@@ -28,6 +28,54 @@ class Settings(BaseSettings):
     delay_threshold_seconds: int = Field(default=60, ge=0)
     log_level: str = "INFO"
     model_path: str = "ml/artifacts"
+    delay_min_seconds: int = -1800
+    delay_max_seconds: int = 7200
+    event_retention_days: int = Field(default=30, ge=1)
+    rollup_retention_days: int = Field(default=365, ge=1)
+    vehicle_position_retention_hours: int = Field(default=2, ge=1)
+    partition_ahead_days: int = Field(default=3, ge=0)
+    occurred_grace_seconds: int = Field(default=300, ge=0)
+    housekeeping_interval_seconds: int = Field(default=600, ge=1)
+    upsert_chunk_size: int = Field(default=2000, ge=1)
+    sampling_rates: str = "1:1.0,0:1.0,2:1.0,109:1.0,4:1.0,11:0.5,3:0.15"
+    sampling_default_rate: float = Field(default=0.1, ge=0, le=1)
+    sampling_cell_daily_cap: int = Field(default=8000, ge=1)
+    train_max_rows: int = Field(default=150000, ge=1)
+    train_cell_cap: int = Field(default=1500, ge=1)
+    train_lookback_days: int | None = Field(default=None, ge=1)
+    ready_min_events_per_day: int = Field(default=5000, ge=0)
+    ready_min_days: int = Field(default=14, ge=0)
+    ready_min_weekday_days: int = Field(default=8, ge=0)
+    ready_min_weekend_days: int = Field(default=4, ge=0)
+    ready_min_events: int = Field(default=200000, ge=0)
+    ready_required_vehicle_types: str = "0,1,3,11"
+    ready_min_events_per_type: int = Field(default=5000, ge=0)
+    ready_required_hours: str = "4-23"
+    ready_min_events_per_hour: int = Field(default=3000, ge=0)
+
+    @property
+    def sampling_rate_map(self) -> dict[int, float]:
+        """Parse SAMPLING_RATES ("type:rate,...") into {route_type: keep rate}."""
+        rates: dict[int, float] = {}
+        for part in self.sampling_rates.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            key, sep, value = part.partition(":")
+            try:
+                if not sep:
+                    raise ValueError
+                route_type, rate = int(key), float(value)
+            except ValueError:
+                raise ValueError(f"Invalid SAMPLING_RATES entry: {part!r}") from None
+            if not 0.0 <= rate <= 1.0:
+                raise ValueError(f"SAMPLING_RATES rate out of range [0, 1]: {part!r}")
+            rates[route_type] = rate
+        return rates
+
+    @property
+    def event_lookback_days(self) -> int:
+        return self.train_lookback_days or self.event_retention_days
 
 
 @lru_cache

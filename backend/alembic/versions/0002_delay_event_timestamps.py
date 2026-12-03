@@ -12,6 +12,8 @@ depends_on = None
 
 def upgrade():
     bind = op.get_bind()
+    if "delay_observations" not in inspect(bind).get_table_names():
+        return  # fresh installs no longer have the table; 0003 creates delay_events
     columns = {column["name"] for column in inspect(bind).get_columns("delay_observations")}
     if "event_timestamp" not in columns:
         op.add_column(
@@ -27,6 +29,8 @@ def upgrade():
 
 def downgrade():
     bind = op.get_bind()
+    if "delay_observations" not in inspect(bind).get_table_names():
+        return
     columns = {column["name"] for column in inspect(bind).get_columns("delay_observations")}
     if "scheduled_timestamp" in columns:
         op.drop_column("delay_observations", "scheduled_timestamp")
