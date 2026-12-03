@@ -123,7 +123,17 @@ The backend reads settings from the project-root `.env` (or environment variable
 
 ## Configuration
 
-Settings come from the project-root `.env`. Main keys: `DATABASE_URL`, `BKK_API_KEY`, `BKK_BASE_URL`, `BKK_POLL_INTERVAL_SECONDS` (minimum 5), `DELAY_THRESHOLD_SECONDS` (default 60), `OPEN_METEO_BASE_URL`, `OPEN_METEO_ARCHIVE_URL`, `BUDAPEST_LATITUDE`/`BUDAPEST_LONGITUDE`, `TIMEZONE`, `WEATHER_CACHE_TTL_SECONDS`, `GTFS_URL`, `RETENTION_DAYS`, `MODEL_PATH`. Never place the BKK key in `VITE_*` variables. `.env` is git-ignored.
+Settings come from the project-root `.env`. Main keys: `DATABASE_URL`, `BKK_API_KEY`, `BKK_BASE_URL`, `BKK_POLL_INTERVAL_SECONDS` (minimum 5), `DELAY_THRESHOLD_SECONDS` (default 60), `OPEN_METEO_BASE_URL`, `OPEN_METEO_ARCHIVE_URL`, `BUDAPEST_LATITUDE`/`BUDAPEST_LONGITUDE`, `TIMEZONE`, `WEATHER_CACHE_TTL_SECONDS`, `GTFS_URL`, `RETENTION_DAYS` (weather only), `MODEL_PATH`, plus the delay-storage keys listed in `.env.example`: `DELAY_MIN_SECONDS`/`DELAY_MAX_SECONDS`, `EVENT_RETENTION_DAYS` (30), `ROLLUP_RETENTION_DAYS` (365), `VEHICLE_POSITION_RETENTION_HOURS` (2), `PARTITION_AHEAD_DAYS`, `OCCURRED_GRACE_SECONDS`, `HOUSEKEEPING_INTERVAL_SECONDS`, `UPSERT_CHUNK_SIZE`, `SAMPLING_RATES`, `SAMPLING_DEFAULT_RATE`, `SAMPLING_CELL_DAILY_CAP`, `TRAIN_MAX_ROWS`, `TRAIN_CELL_CAP`, `TRAIN_LOOKBACK_DAYS` and the `READY_*` thresholds. Never place the BKK key in `VITE_*` variables. `.env` is git-ignored.
+
+## Delay storage, readiness and training
+Delays are stored as one row per stop event in `delay_events` (key: service date, trip, stop sequence). The collector upserts each event on every feed snapshot, so repeated snapshots update the same row instead of appending. Only trips selected by hash-based sampling are stored, and a per-day cap per (local date, vehicle type, local hour) cell keeps hours and vehicle types balanced. On PostgreSQL the table is partitioned by service date; partitions older than `EVENT_RETENTION_DAYS` (30) are dropped, `delay_rollup_hourly` keeps hourly aggregates for `ROLLUP_RETENTION_DAYS` (365). Analytics and training use only events that have occurred. The old `delay_observations` table is renamed to `delay_observations_legacy` by migration `0003` and is never dropped automatically.
+
+Check whether enough data exists, then train:
+```bash
+docker compose exec api python -m scripts.data_readiness
+docker compose exec api python -m scripts.train_model
+```
+Outside Docker, run `python -m scripts.data_readiness` and `python -m scripts.train_model` from `backend/`. Readiness prints `READY` or `NOT READY`, the reasons and an estimate of the extra calendar days needed. The exit code is 0 in both cases.
 
 ## API overview
 
@@ -159,4 +169,7 @@ Tests use local fixtures and do not require provider credentials. GitHub Actions
 - The static importer refreshes schedule reference data in place; historical schedule versioning is not retained.
 - Scheduled weather archive collection is not configured; weather is imported on demand.
 - BKK Alerts are not persisted; PostGIS is not used (plain latitude/longitude columns).
+- Because only a sample of trips is stored, buses outside the sample show `delay_seconds: null` on the live map (`/vehicles`). Metro, tram, rail and ferry are kept in full; trolleybus at 50% and bus at 15% by default.
+- The hourly rollup cannot answer medians (not additive). Median aggregation, any `stop_id` filter and the `stop_id` dimension read `delay_events`, so medians only cover the last `EVENT_RETENTION_DAYS` days. Averages and percentages use the rollup and reach back up to `ROLLUP_RETENTION_DAYS`.
+- A stop event counts as occurred when its reported time has passed; the stored delay is BKK's last reported value for that event, not an independent measurement.
 - Delay analytics are aggregated inside the database (SQL `GROUP BY`), so memory use does not grow with table size. Medians are true medians (`percentile_cont` on PostgreSQL); the overview median previously returned the upper-middle element.
