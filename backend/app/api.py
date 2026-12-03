@@ -9,8 +9,15 @@ from app.core.config import get_settings
 from app.database import get_db
 from app.ml import model_status as read_model_status
 from app.ml import predict as predict_delay
-from app.models import DelayObservation, IngestionRun, Route, Stop, VehiclePosition
-from app.services.analytics import aggregate_delays, list_routes, local_date_bound, overview
+from app.models import (
+    DelayEvent,
+    DelayRollup,
+    IngestionRun,
+    Route,
+    Stop,
+    VehiclePosition,
+)
+from app.services.analytics import aggregate_delays, list_routes, overview
 from app.services.weather import WeatherClient, weather_at
 
 router = APIRouter(prefix="/api/v1")
@@ -46,14 +53,15 @@ def vehicles(line: str | None = None, db: Session = Depends(get_db)):
     )
     delays = {}
     if trip_ids:
+        now = datetime.now(UTC)
         delay_rows = db.execute(
-            select(DelayObservation.trip_id, DelayObservation.delay_seconds)
+            select(DelayEvent.trip_id, DelayEvent.delay_seconds)
             .where(
-                DelayObservation.trip_id.in_(trip_ids),
-                DelayObservation.delay_seconds.is_not(None),
-                DelayObservation.observed_at >= datetime.now(UTC) - timedelta(minutes=5),
+                DelayEvent.trip_id.in_(trip_ids),
+                DelayEvent.service_date >= now.date() - timedelta(days=1),
+                DelayEvent.last_observed_at >= now - timedelta(minutes=5),
             )
-            .order_by(DelayObservation.observed_at.desc())
+            .order_by(DelayEvent.last_observed_at.desc())
         ).all()
         for trip_id, delay_seconds in delay_rows:
             delays.setdefault(trip_id, delay_seconds)
@@ -208,29 +216,25 @@ def delay_observations(
 ):
     if start_date and end_date and end_date < start_date:
         raise HTTPException(status_code=422, detail="end_date must not precede start_date")
-    query = select(DelayObservation)
+    query = select(DelayEvent).where(DelayEvent.occurred)
     if route_id:
-        query = query.where(DelayObservation.route_id == route_id)
+        query = query.where(DelayEvent.route_id == route_id)
     if vehicle_type is not None:
-        query = query.where(
-            DelayObservation.route_id.in_(
-                select(Route.route_id).where(Route.route_type == vehicle_type)
-            )
-        )
+        query = query.where(DelayEvent.vehicle_type == vehicle_type)
     if stop_id:
-        query = query.where(DelayObservation.stop_id == stop_id)
+        query = query.where(DelayEvent.stop_id == stop_id)
     if start_date:
-        query = query.where(DelayObservation.observed_at >= local_date_bound(start_date))
+        query = query.where(DelayEvent.local_date >= start_date)
     if end_date:
-        query = query.where(DelayObservation.observed_at <= local_date_bound(end_date, end=True))
-    rows = db.scalars(query.order_by(DelayObservation.observed_at.desc()).limit(limit)).all()
+        query = query.where(DelayEvent.local_date <= end_date)
+    rows = db.scalars(query.order_by(DelayEvent.last_observed_at.desc()).limit(limit)).all()
     return [
         {
             "trip_id": r.trip_id,
             "route_id": r.route_id,
             "stop_id": r.stop_id,
             "delay_seconds": r.delay_seconds,
-            "observed_at": r.observed_at,
+            "observed_at": r.last_observed_at,
         }
         for r in rows
     ]
@@ -264,12 +268,7 @@ async def historical_weather(start_date: date, end_date: date):
 def model_status(db: Session = Depends(get_db)):
     status = read_model_status()
     status["collected_observations"] = (
-        db.scalar(
-            select(func.count(DelayObservation.id)).where(
-                DelayObservation.delay_seconds.is_not(None)
-            )
-        )
-        or 0
+        int(db.scalar(select(func.sum(DelayRollup.sample_count))) or 0)
     )
     return status
 

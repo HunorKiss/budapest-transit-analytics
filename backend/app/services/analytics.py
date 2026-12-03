@@ -1,11 +1,11 @@
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Float, Integer, case, cast, func, select
+from sqlalchemy import Float, case, cast, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models import DelayObservation, Route, VehiclePosition
+from app.models import DelayEvent, DelayRollup, Route, VehiclePosition
 
 _LOCAL_TZ_NAME = "Europe/Budapest"
 _LOCAL_TZ = ZoneInfo(_LOCAL_TZ_NAME)
@@ -21,36 +21,8 @@ def _is_postgres(db: Session) -> bool:
     return bool(bind) and bind.dialect.name == "postgresql"
 
 
-def _local_ts(db: Session):
-    """Return observed_at expressed in Europe/Budapest local wall-clock time."""
-    # Postgres: observed_at (timestamptz) AT TIME ZONE 'Europe/Budapest' yields the
-    # local timestamp; func.timezone(zone, ts) is the functional spelling.
-    return func.timezone(_LOCAL_TZ_NAME, DelayObservation.observed_at)
-
-
-def _local_hour(db: Session):
-    if _is_postgres(db):
-        return cast(func.extract("hour", _local_ts(db)), Integer)
-    return func.budapest_hour(DelayObservation.observed_at)
-
-
-def _local_weekday(db: Session):
-    # Python weekday(): Monday=0..Sunday=6. Postgres extract(dow): Sunday=0..Saturday=6.
-    if _is_postgres(db):
-        iso_dow = func.extract("isodow", _local_ts(db))  # Monday=1..Sunday=7
-        return cast(iso_dow - 1, Integer)
-    return func.budapest_weekday(DelayObservation.observed_at)
-
-
-def _local_date(db: Session):
-    if _is_postgres(db):
-        # to_char keeps the YYYY-MM-DD string shape the frontend/tests expect.
-        return func.to_char(_local_ts(db), "YYYY-MM-DD")
-    return func.budapest_date(DelayObservation.observed_at)
-
-
 def _median_expr(db: Session):
-    column = DelayObservation.delay_seconds
+    column = DelayEvent.delay_seconds
     if _is_postgres(db):
         return func.percentile_cont(0.5).within_group(column.asc())
     return func.median(column)
@@ -59,6 +31,18 @@ def _median_expr(db: Session):
 def _count_filter(condition):
     """Portable COUNT(*) FILTER (WHERE condition): a SUM over a 0/1 CASE."""
     return func.sum(case((condition, 1), else_=0))
+
+
+def _use_rollup(method: str, stop_id: str | None, dimension: str) -> bool:
+    """The hourly rollup answers averages and percentages that do not involve stops.
+
+    Medians are not additive, and the rollup has no stop column, so those use events.
+    """
+    return method == "average" and not stop_id and dimension != "stop_id"
+
+
+def _today_local() -> date:
+    return datetime.now(UTC).astimezone(_LOCAL_TZ).date()
 
 
 def overview(db: Session) -> dict:
@@ -75,27 +59,24 @@ def overview(db: Session) -> dict:
         )
         or 0
     )
-
-    threshold = get_settings().delay_threshold_seconds
-    column = DelayObservation.delay_seconds
-    delayed_condition = column > threshold
-    row = db.execute(
+    since = _today_local() - timedelta(days=get_settings().event_retention_days)
+    observations, delay_sum, delayed_count = db.execute(
         select(
-            func.count(column),
-            func.avg(cast(column, Float)),
-            _median_expr(db),
-            _count_filter(delayed_condition),
-        ).where(column.is_not(None))
+            func.sum(DelayRollup.sample_count),
+            func.sum(DelayRollup.delay_sum),
+            func.sum(DelayRollup.delayed_count),
+        ).where(DelayRollup.local_date >= since)
     ).one()
-    observations, average, median_value, delayed_count = row
-
+    median_value = db.scalar(
+        select(_median_expr(db)).where(DelayEvent.occurred, DelayEvent.local_date >= since)
+    )
     if latest is not None and latest.tzinfo is None:
         latest = latest.replace(tzinfo=UTC)
     observations = int(observations or 0)
     has_values = observations > 0
     return {
         "tracked_vehicles": int(tracked_vehicles),
-        "average_delay_seconds": float(average) if has_values and average is not None else None,
+        "average_delay_seconds": int(delay_sum) / observations if has_values else None,
         "median_delay_seconds": float(median_value)
         if has_values and median_value is not None
         else None,
@@ -107,17 +88,16 @@ def overview(db: Session) -> dict:
 
 
 def by_line(db: Session) -> list[dict]:
-    column = DelayObservation.delay_seconds
-    route_key = func.coalesce(DelayObservation.route_id, "unknown")
+    samples = func.sum(DelayRollup.sample_count)
+    average = cast(func.sum(DelayRollup.delay_sum), Float) / samples
     rows = db.execute(
         select(
-            route_key.label("route_id"),
-            func.avg(cast(column, Float)).label("average"),
-            func.count(column).label("sample_count"),
+            DelayRollup.route_id.label("route_id"),
+            average.label("average"),
+            samples.label("sample_count"),
         )
-        .where(column.is_not(None))
-        .group_by(route_key)
-        .order_by(func.avg(cast(column, Float)).desc())
+        .group_by(DelayRollup.route_id)
+        .order_by(average.desc())
     ).all()
     return [
         {
@@ -126,6 +106,7 @@ def by_line(db: Session) -> list[dict]:
             "sample_count": int(r.sample_count),
         }
         for r in rows
+        if r.sample_count
     ]
 
 
@@ -145,65 +126,38 @@ def aggregate_delays(
         raise ValueError("Unsupported aggregation dimension")
     if method not in {"average", "median"}:
         raise ValueError("Aggregation must be 'average' or 'median'")
-
     threshold = get_settings().delay_threshold_seconds
-    column = DelayObservation.delay_seconds
-    hour_expr = _local_hour(db)
-    weekday_expr = _local_weekday(db)
-
-    if dimension == "hour":
-        group_expr = hour_expr
-    elif dimension == "date":
-        group_expr = _local_date(db)
+    if _use_rollup(method, stop_id, dimension):
+        query, table = _rollup_query(dimension, threshold), DelayRollup
     else:
-        group_expr = func.coalesce(getattr(DelayObservation, dimension), "unknown")
-
-    average_expr = func.avg(cast(column, Float))
-    median_expr = _median_expr(db)
-    on_time_count = _count_filter((column >= -threshold) & (column <= threshold))
-    delayed_count = _count_filter(column > threshold)
-    sample_count = func.count(column)
-
-    query = select(
-        group_expr.label("dimension"),
-        average_expr.label("average"),
-        median_expr.label("median"),
-        func.max(column).label("max"),
-        sample_count.label("sample_count"),
-        on_time_count.label("on_time_count"),
-        delayed_count.label("delayed_count"),
-    ).where(column.is_not(None))
-
+        query, table = _event_query(db, dimension, threshold), DelayEvent
     if route_id:
-        query = query.where(DelayObservation.route_id == route_id)
+        query = query.where(table.route_id == route_id)
     if vehicle_type is not None:
-        query = query.where(
-            DelayObservation.route_id.in_(
-                select(Route.route_id).where(Route.route_type == vehicle_type)
-            )
-        )
+        query = query.where(table.vehicle_type == vehicle_type)
     if stop_id:
-        query = query.where(DelayObservation.stop_id == stop_id)
+        query = query.where(table.stop_id == stop_id)
     if start_date:
-        query = query.where(DelayObservation.observed_at >= local_date_bound(start_date))
+        query = query.where(table.local_date >= start_date)
     if end_date:
-        query = query.where(DelayObservation.observed_at <= local_date_bound(end_date, end=True))
+        query = query.where(table.local_date <= end_date)
     if hour is not None:
-        query = query.where(hour_expr == hour)
+        query = query.where(table.local_hour == hour)
     if weekday is not None:
-        query = query.where(weekday_expr == weekday)
-
+        query = query.where(table.local_weekday == weekday)
+    group_expr = _dimension_column(table, dimension)
     query = query.group_by(group_expr)
-
     output = []
     for r in db.execute(query).all():
-        count = int(r.sample_count)
+        count = int(r.sample_count or 0)
         if count == 0:
             continue
         avg = float(r.average)
         median_value = float(r.median) if r.median is not None else avg
         if dimension == "hour":
             key = int(r.dimension)
+        elif dimension == "date":
+            key = r.dimension.isoformat() if hasattr(r.dimension, "isoformat") else r.dimension
         else:
             key = r.dimension if r.dimension is not None else "unknown"
         output.append(
@@ -219,10 +173,51 @@ def aggregate_delays(
                 "value_seconds": median_value if method == "median" else avg,
             }
         )
-
     if dimension in {"hour", "date"}:
         return sorted(output, key=lambda item: item[dimension])
     return sorted(output, key=lambda item: item["value_seconds"], reverse=True)
+
+
+def _dimension_column(table, dimension: str):
+    if dimension == "hour":
+        return table.local_hour
+    if dimension == "date":
+        return table.local_date
+    return func.coalesce(getattr(table, dimension), "unknown")
+
+
+def _rollup_query(dimension: str, threshold: int):
+    """Hourly-rollup select. The median is the sample-weighted mean of the cell medians."""
+    samples = func.sum(DelayRollup.sample_count)
+    weighted = func.sum(
+        case((DelayRollup.median_seconds.is_not(None), DelayRollup.median_seconds), else_=0)
+        * DelayRollup.sample_count
+    )
+    median_samples = func.sum(
+        case((DelayRollup.median_seconds.is_not(None), DelayRollup.sample_count), else_=0)
+    )
+    return select(
+        _dimension_column(DelayRollup, dimension).label("dimension"),
+        (cast(func.sum(DelayRollup.delay_sum), Float) / samples).label("average"),
+        case((median_samples > 0, weighted / median_samples), else_=None).label("median"),
+        func.max(DelayRollup.delay_max).label("max"),
+        samples.label("sample_count"),
+        func.sum(DelayRollup.on_time_count).label("on_time_count"),
+        func.sum(DelayRollup.delayed_count).label("delayed_count"),
+    )
+
+
+def _event_query(db: Session, dimension: str, threshold: int):
+    column = DelayEvent.delay_seconds
+    return select(
+        _dimension_column(DelayEvent, dimension).label("dimension"),
+        func.avg(cast(column, Float)).label("average"),
+        _median_expr(db).label("median"),
+        func.max(column).label("max"),
+        func.count(column).label("sample_count"),
+        _count_filter((column >= -threshold) & (column <= threshold)).label("on_time_count"),
+        _count_filter(column > threshold).label("delayed_count"),
+    ).where(DelayEvent.occurred)
 
 
 def list_routes(db: Session) -> list[dict]:
