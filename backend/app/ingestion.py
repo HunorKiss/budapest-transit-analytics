@@ -60,7 +60,7 @@ def _store_delay_events(db: Session, rows: list[dict[str, Any]]) -> tuple[int, C
     since = today - timedelta(days=1)
     quota = QuotaTracker.build(
         delay_store.load_cell_counts(db, since),
-        delay_store.load_known_trips(db, since),
+        delay_store.load_known_events(db, since, {r["trip_id"] for r in rows if r.get("trip_id")}),
         settings.sampling_cell_daily_cap,
     )
     window = set(delay_store.partition_window(today, settings))
@@ -74,16 +74,19 @@ def _store_delay_events(db: Session, rows: list[dict[str, Any]]) -> tuple[int, C
         if not policy.keeps(trip_id, vehicle_type):
             skipped[SKIP_UNSAMPLED] += 1
             continue
-        event = delay_store.build_event(item, vehicle_type, item["observed_at"], settings, db)
+        stop_sequence = item.get("stop_sequence")
+
+        def gate(service_date, local_date, local_hour, trip_id=trip_id, seq=stop_sequence):
+            if service_date not in window:
+                return SKIP_NO_PARTITION
+            cell = (local_date, vehicle_type, local_hour)
+            return None if quota.admit(service_date, trip_id, seq, cell) else SKIP_QUOTA
+
+        event = delay_store.build_event(
+            item, vehicle_type, item["observed_at"], settings, db, gate=gate
+        )
         if isinstance(event, str):
             skipped[event] += 1
-            continue
-        if event["service_date"] not in window:
-            skipped[SKIP_NO_PARTITION] += 1
-            continue
-        cell = (event["local_date"], vehicle_type, event["local_hour"])
-        if not quota.admit(event["service_date"], trip_id, cell):
-            skipped[SKIP_QUOTA] += 1
             continue
         events.append(event)
     written = delay_store.upsert_events(db, events, settings.upsert_chunk_size)

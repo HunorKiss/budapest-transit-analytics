@@ -156,7 +156,9 @@ def migrate(
             return
         if not dry_run:
             ensure_partitions(db, {event["service_date"] for event in pending})
-            report["events_written"] += upsert_events(db, pending, settings.upsert_chunk_size)
+            report["events_written"] += upsert_events(
+                db, pending, settings.upsert_chunk_size, count_updates=False
+            )
         pending.clear()
 
     window = timedelta(minutes=window_minutes)

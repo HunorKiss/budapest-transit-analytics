@@ -6,7 +6,7 @@ single plain table.
 """
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -58,8 +58,12 @@ def build_event(
     observed_at: datetime,
     settings: Settings,
     db: Session,
+    gate: Callable[[date, date, int], str | None] | None = None,
 ) -> dict[str, Any] | str:
     """Turn one normalized TripUpdate stop row into an event dict, or return a skip reason.
+
+    gate(service_date, local_date, local_hour) may return a skip reason (partition window,
+    quota). It runs before the schedule lookup whenever the feed delay is present.
 
     The GTFS schedule lookup only runs when the feed gave no delay but an event time.
     Missing delay stays unknown (skipped); out-of-range delays are dropped, not clamped.
@@ -80,6 +84,17 @@ def build_event(
 
     event_timestamp = item.get("event_timestamp")
     reported = item.get("delay_seconds")
+    bucket_time = event_timestamp if event_timestamp is not None else observed_at
+    local_date, local_hour, local_weekday = local_fields(bucket_time)
+    gated = False
+    if reported is not None:
+        if not settings.delay_min_seconds <= reported <= settings.delay_max_seconds:
+            return SKIP_OUTLIER
+        if gate is not None:
+            gated = True
+            reason = gate(service_date, local_date, local_hour)
+            if reason:
+                return reason
     scheduled = None
     if reported is None and event_timestamp is not None:
         scheduled = scheduled_stop_timestamp(
@@ -94,11 +109,13 @@ def build_event(
         return SKIP_NULL_DELAY
     if delay < settings.delay_min_seconds or delay > settings.delay_max_seconds:
         return SKIP_OUTLIER
+    if gate is not None and not gated:
+        reason = gate(service_date, local_date, local_hour)
+        if reason:
+            return reason
     if scheduled is None and event_timestamp is not None:
         scheduled = event_timestamp - timedelta(seconds=delay)
 
-    bucket_time = event_timestamp if event_timestamp is not None else observed_at
-    local_date, local_hour, local_weekday = local_fields(bucket_time)
     return {
         "service_date": service_date,
         "trip_id": trip_id,
@@ -132,8 +149,16 @@ def _collapse(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
-def upsert_events(db: Session, events: Iterable[dict[str, Any]], chunk_size: int = 2000) -> int:
+def upsert_events(
+    db: Session,
+    events: Iterable[dict[str, Any]],
+    chunk_size: int = 2000,
+    count_updates: bool = True,
+) -> int:
     """Upsert events in chunks, committing per chunk. Returns the rows submitted.
+
+    With count_updates=False an existing row keeps its update_count (used by the
+    legacy migration so re-runs do not inflate it).
 
     Rows rejected by the out-of-order guard are included in the count because the
     database does not report them separately.
@@ -157,7 +182,7 @@ def upsert_events(db: Session, events: Iterable[dict[str, Any]], chunk_size: int
             index_elements=["service_date", "trip_id", "stop_sequence"],
             set_={
                 **{name: stmt.excluded[name] for name in _UPDATE_COLUMNS},
-                "update_count": table.c.update_count + 1,
+                "update_count": table.c.update_count + 1 if count_updates else table.c.update_count,
                 "occurred": table.c.occurred | stmt.excluded.occurred,
             },
             where=stmt.excluded.last_observed_at >= table.c.last_observed_at,
@@ -324,10 +349,10 @@ def refresh_rollup(db: Session, local_date: date, threshold_seconds: int | None 
 
 
 def refresh_recent_rollups(db: Session, today_local: date, threshold_seconds: int | None = None):
-    """Refresh today's and yesterday's rollup. Returns total rollup rows written."""
+    """Refresh the rollup for today-2..today, the days mark_occurred can still change."""
     return sum(
         refresh_rollup(db, today_local - timedelta(days=offset), threshold_seconds)
-        for offset in (0, 1)
+        for offset in (0, 1, 2)
     )
 
 
@@ -381,10 +406,18 @@ def load_cell_counts(db: Session, since_local_date: date) -> dict[tuple, int]:
     return {(row[0], row[1], row[2]): row[3] for row in rows}
 
 
-def load_known_trips(db: Session, since_service_date: date) -> set[tuple]:
-    rows = db.execute(
-        select(DelayEvent.service_date, DelayEvent.trip_id)
-        .where(DelayEvent.service_date >= since_service_date)
-        .distinct()
-    )
-    return {(row[0], row[1]) for row in rows}
+def load_known_events(
+    db: Session, since_service_date: date, trip_ids: Iterable[str], chunk_size: int = 500
+) -> set[tuple]:
+    """Keys (service_date, trip_id, stop_sequence) already stored for the given trips."""
+    ids = sorted(set(trip_ids))
+    known: set[tuple] = set()
+    for start in range(0, len(ids), chunk_size):
+        rows = db.execute(
+            select(DelayEvent.service_date, DelayEvent.trip_id, DelayEvent.stop_sequence).where(
+                DelayEvent.service_date >= since_service_date,
+                DelayEvent.trip_id.in_(ids[start : start + chunk_size]),
+            )
+        )
+        known.update((row[0], row[1], row[2]) for row in rows)
+    return known

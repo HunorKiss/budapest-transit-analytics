@@ -262,9 +262,9 @@ The loop sleeps for `BKK_POLL_INTERVAL_SECONDS` between cycles. If the tables do
 
 ### 9.1 Sampling and storage
 - **Trip sampling:** a trip is kept when `blake2b(trip_id)/2^64 < rate(vehicle_type)`, so a sampled trip is kept in every snapshot. Defaults (`SAMPLING_RATES`): metro, tram, rail, ferry 1.0; trolleybus 0.5; bus 0.15; unknown types `SAMPLING_DEFAULT_RATE` 0.1.
-- **Time-of-day balance:** at most `SAMPLING_CELL_DAILY_CAP` (8000) new events per (local date, vehicle type, local hour). Peak hours hit the cap first. Already stored trips keep updating when a cell is full.
+- **Time-of-day balance:** at most `SAMPLING_CELL_DAILY_CAP` (8000) new events per (local date, vehicle type, local hour); each new stop event counts, not each trip. Peak hours hit the cap first. Events that are already stored keep updating when a cell is full.
 - **Map effect:** `/vehicles` reads delays from `delay_events` (last 5 minutes), so vehicles outside the sample show `delay_seconds: null`.
-- **Rollup:** averages and on-time/delayed percentages are answered from `delay_rollup_hourly` unless the request has a `stop_id` filter or groups by stop. Medians are not additive, so median requests, `stop_id` filters and the stop dimension read `delay_events` and only cover `EVENT_RETENTION_DAYS`. `overview` takes count, average and delayed percent from the rollup and the median from `delay_events`, both limited to the event retention window.
+- **Rollup:** averages and on-time/delayed percentages are answered from `delay_rollup_hourly` unless the request has a `stop_id` filter or groups by stop. Medians are not additive, so median requests, `stop_id` filters and the stop dimension read `delay_events` and only cover `EVENT_RETENTION_DAYS`. `overview` takes count, average and delayed percent from the rollup and the median from `delay_events`, both limited to the event retention window. With `aggregation=average`, the `median_delay_seconds` field of by-line/by-date rows is approximate: it is the sample-weighted mean of the per-hour-cell medians stored in the rollup (the average when no cell has a median). `aggregation=median` returns the exact median.
 - **Occurred:** analytics and training count only occurred events. The stored delay is BKK's last reported value for the event, not an independent measurement.
 - **Legacy data:** `python -m scripts.migrate_legacy_delays` (`--table`, `--since/--until`, `--window-minutes`, `--dry-run`) converts legacy rows. Their service date is approximated as the local date of `event_timestamp − 3 h`.
 
@@ -321,8 +321,8 @@ A representative run on the live database produced:
 
 | Metric | Value |
 | --- | --- |
-| Model version | `delay-extra-trees-v3-sampled` |
-| Training sample | 150,000 (most recent, chronological) |
+| Model version | `delay-extra-trees-v4-stratified` |
+| Training sample | up to 150,000 (stratified by local date, vehicle type and local hour; chronological split after sampling) |
 | Validation rows | 30,000 |
 | Model MAE | ~104.7 s |
 | Baseline MAE | ~105.0 s |
@@ -370,7 +370,7 @@ Settings load from the project-root `.env` via Pydantic (`backend/app/core/confi
 | `UPSERT_CHUNK_SIZE` | 2000 | Rows per upsert/commit. |
 | `SAMPLING_RATES` | `1:1.0,0:1.0,2:1.0,109:1.0,4:1.0,11:0.5,3:0.15` | `route_type:keep_rate` pairs. |
 | `SAMPLING_DEFAULT_RATE` | 0.1 | Rate for unknown vehicle type or route. |
-| `SAMPLING_CELL_DAILY_CAP` | 8000 | New events per (local date, vehicle type, local hour). |
+| `SAMPLING_CELL_DAILY_CAP` | 8000 | New stop events (not trips) per (local date, vehicle type, local hour). |
 | `TRAIN_MAX_ROWS` / `TRAIN_CELL_CAP` / `TRAIN_LOOKBACK_DAYS` | 150000 / 1500 / `EVENT_RETENTION_DAYS` | Training sampler limits. |
 | `READY_MIN_EVENTS_PER_DAY` | 5000 | Events for a day to count as covered. |
 | `READY_MIN_DAYS` / `READY_MIN_WEEKDAY_DAYS` / `READY_MIN_WEEKEND_DAYS` | 14 / 8 / 4 | Covered-day thresholds. |

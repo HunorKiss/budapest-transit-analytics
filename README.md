@@ -83,7 +83,7 @@ Import weather for the same time window the collector is gathering delays, so we
 docker compose exec api python -m scripts.train_model
 ```
 
-Training uses a recent chronological sample, splits train/validation by time (no leakage), and **publishes a model only if it beats the training-mean baseline**. On success it writes `delay_model.joblib` and `evaluation.json` to the `model-artifacts` volume, and the Predictions page becomes available. Verify:
+Training uses a stratified sample (by local date, vehicle type and local hour), splits train/validation by time (no leakage), and **publishes a model only if it beats the training-mean baseline**. On success it writes `delay_model.joblib` and `evaluation.json` to the `model-artifacts` volume, and the Predictions page becomes available. Verify:
 
 ```bash
 curl -s http://localhost:8000/api/v1/predictions/model-status
@@ -170,6 +170,7 @@ Tests use local fixtures and do not require provider credentials. GitHub Actions
 - Scheduled weather archive collection is not configured; weather is imported on demand.
 - BKK Alerts are not persisted; PostGIS is not used (plain latitude/longitude columns).
 - Because only a sample of trips is stored, buses outside the sample show `delay_seconds: null` on the live map (`/vehicles`). Metro, tram, rail and ferry are kept in full; trolleybus at 50% and bus at 15% by default.
+- With `aggregation=average`, `median_delay_seconds` is approximate (sample-weighted mean of per-hour-cell medians from the rollup); `aggregation=median` is exact.
 - The hourly rollup cannot answer medians (not additive). Median aggregation, any `stop_id` filter and the `stop_id` dimension read `delay_events`, so medians only cover the last `EVENT_RETENTION_DAYS` days. Averages and percentages use the rollup and reach back up to `ROLLUP_RETENTION_DAYS`.
 - A stop event counts as occurred when its reported time has passed; the stored delay is BKK's last reported value for that event, not an independent measurement.
 - Delay analytics are aggregated inside the database (SQL `GROUP BY`), so memory use does not grow with table size. Medians are true medians (`percentile_cont` on PostgreSQL); the overview median previously returned the upper-middle element.

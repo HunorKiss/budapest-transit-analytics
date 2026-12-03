@@ -38,16 +38,17 @@ def test_decision_is_the_same_across_snapshots():
     assert first == [policy.keeps(f"t{i}", 3) for i in range(300)]
 
 
-def test_quota_stops_new_trips_at_cap_but_admits_known_trips():
+def test_quota_counts_events_and_admits_stored_events():
     day = date(2026, 1, 5)
     cell = (day, 3, 8)
-    quota = QuotaTracker.build({cell: 1}, {(day, "known")}, cap=2)
-    assert quota.admit(day, "new-1", cell) is True
-    assert quota.admit(day, "new-2", cell) is False
-    assert quota.admit(day, "known", cell) is True
-    assert quota.admit(day, "new-1", cell) is True  # admitted earlier, keeps updating
-    assert quota.cell_counts[cell] == 2
-    assert quota.admit(day, "other-cell", (day, 3, 9)) is True
+    quota = QuotaTracker.build({cell: 1}, {(day, "known", 1)}, cap=3)
+    assert quota.admit(day, "new-1", 1, cell) is True
+    assert quota.admit(day, "new-1", 2, cell) is True  # a second stop is a second event
+    assert quota.admit(day, "new-1", 3, cell) is False
+    assert quota.admit(day, "known", 1, cell) is True
+    assert quota.admit(day, "new-1", 1, cell) is True  # admitted earlier, keeps updating
+    assert quota.cell_counts[cell] == 3
+    assert quota.admit(day, "other-cell", 1, (day, 3, 9)) is True
 
 
 def test_sampling_rates_setting_is_parsed():

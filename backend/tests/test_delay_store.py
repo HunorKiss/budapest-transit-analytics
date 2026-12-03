@@ -358,9 +358,9 @@ def test_state_loaders():
         _insert(db, trip_id="t1", vehicle_type=3)
         _insert(db, trip_id="t2", vehicle_type=3, stop_sequence=5)
         assert delay_store.load_cell_counts(db, date(2026, 1, 5)) == {(date(2026, 1, 5), 3, 8): 2}
-        assert delay_store.load_known_trips(db, date(2026, 1, 5)) == {
-            (date(2026, 1, 5), "t1"),
-            (date(2026, 1, 5), "t2"),
+        assert delay_store.load_known_events(db, date(2026, 1, 5), ["t1", "t2", "t3"]) == {
+            (date(2026, 1, 5), "t1", 4),
+            (date(2026, 1, 5), "t2", 5),
         }
 
 

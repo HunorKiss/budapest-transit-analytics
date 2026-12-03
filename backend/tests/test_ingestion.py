@@ -166,7 +166,7 @@ def test_outliers_and_unkeyable_rows_are_not_stored(factory):
     assert _events(factory) == []
 
 
-def test_daily_cell_cap_limits_new_trips_but_not_known_trips(factory, monkeypatch):
+def test_daily_cell_cap_limits_new_events_but_not_stored_events(factory, monkeypatch):
     monkeypatch.setattr(
         ingestion, "get_settings", lambda: Settings(_env_file=None, sampling_cell_daily_cap=1)
     )
@@ -176,11 +176,12 @@ def test_daily_cell_cap_limits_new_trips_but_not_known_trips(factory, monkeypatc
     asyncio.run(ingestion.collect_once(FakeClient(trip_updates=feed)))
     stored = [row.trip_id for row in _events(factory)]
     assert len(stored) == 1
-    # The stored trip keeps updating at the cap, a second stop of it is still admitted.
+    # A stored event keeps updating at the cap; a new stop of the same trip is a new event.
     more = gtfs_realtime_pb2.FeedMessage()
+    _trip_update(more, stored[0], "metro")
     _trip_update(more, stored[0], "metro", stop_sequence=4)
     asyncio.run(ingestion.collect_once(FakeClient(trip_updates=more)))
-    assert len(_events(factory)) == 2
+    assert len(_events(factory)) == 1
 
 
 def test_failing_fetch_never_exposes_the_bkk_key(factory, caplog):

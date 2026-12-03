@@ -162,3 +162,11 @@ def test_since_until_limit_the_range_and_empty_table_is_fine():
     assert report["rows_read"] == 0
     empty = _db()
     assert migrate(empty, settings=SETTINGS, today=TODAY)["rows_read"] == 0
+
+
+def test_rerun_does_not_inflate_update_count():
+    db = _db()
+    _fixture(db)
+    migrate(db, window_minutes=60, settings=SETTINGS, today=TODAY)
+    migrate(db, window_minutes=60, settings=SETTINGS, today=TODAY)
+    assert {e.update_count for e in _events(db).values()} == {1}

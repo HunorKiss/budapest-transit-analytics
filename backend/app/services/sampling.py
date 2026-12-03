@@ -38,23 +38,24 @@ class SamplingPolicy:
 class QuotaTracker:
     """Caps new events per (local_date, vehicle_type, local_hour) cell.
 
-    Trips that are already stored are always admitted so they keep updating.
+    Every event that is not stored yet counts against its cell. Events that are
+    already stored are always admitted so they keep updating.
     """
 
     cell_counts: dict[Cell, int]
-    known_trips: set[tuple]
+    known_events: set[tuple]
     cap: int
     _admitted: set[tuple] = field(default_factory=set)
 
     @classmethod
     def build(
-        cls, cell_counts: Mapping[Cell, int], known_trips: Iterable[tuple], cap: int
+        cls, cell_counts: Mapping[Cell, int], known_events: Iterable[tuple], cap: int
     ) -> "QuotaTracker":
-        return cls(dict(cell_counts), set(known_trips), cap)
+        return cls(dict(cell_counts), set(known_events), cap)
 
-    def admit(self, service_date, trip_id: str, cell: Cell) -> bool:
-        key = (service_date, trip_id)
-        if key in self.known_trips or key in self._admitted:
+    def admit(self, service_date, trip_id: str, stop_sequence: int, cell: Cell) -> bool:
+        key = (service_date, trip_id, stop_sequence)
+        if key in self.known_events or key in self._admitted:
             return True
         if self.cell_counts.get(cell, 0) >= self.cap:
             return False
