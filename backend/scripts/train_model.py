@@ -6,12 +6,8 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.database import SessionLocal
 from app.ml import train_rows
-from app.models import DelayObservation, Route, WeatherObservation
-
-# Number of DelayObservation rows pulled from the database per round trip. The
-# ORM result set is streamed in chunks (yield_per) instead of materializing
-# every row at once, so peak memory stays bounded on large datasets.
-FETCH_CHUNK_SIZE = 5000
+from app.models import WeatherObservation
+from app.services.training_data import sample_training_rows
 
 
 def _weather_by_hour(db) -> dict:
@@ -24,30 +20,12 @@ def _weather_by_hour(db) -> dict:
     return weather_by_time
 
 
-def _iter_rows(db, route_types: dict, weather_by_time: dict) -> Iterator[dict]:
-    # Stream delay observations in chronological order and build one lightweight
-    # feature-source dict per row on demand. The ORM objects for each chunk are
-    # released before the next chunk is fetched, keeping memory bounded.
-    statement = (
-        select(DelayObservation)
-        .where(DelayObservation.delay_seconds.is_not(None))
-        .order_by(DelayObservation.observed_at)
-        .execution_options(yield_per=FETCH_CHUNK_SIZE)
-    )
-    for record in db.scalars(statement):
-        observed_at = record.observed_at
-        if observed_at.tzinfo is None:
-            observed_at = observed_at.replace(tzinfo=UTC)
-        row = {
-            "route_id": record.route_id,
-            "stop_id": record.stop_id,
-            "stop_sequence": record.stop_sequence,
-            "delay_seconds": record.delay_seconds,
-            "observed_at": observed_at,
-            "vehicle_type": route_types.get(record.route_id),
-        }
-        weather_hour = observed_at.replace(minute=0, second=0, microsecond=0)
-        wx = weather_by_time.get(weather_hour)
+def _iter_rows(rows: Iterator[dict], weather_by_time: dict) -> Iterator[dict]:
+    # Attach the hourly weather to each sampled row; the sampler already provides
+    # route, stop, delay, vehicle type and the UTC event time.
+    for row in rows:
+        observed_at = row["observed_at"]
+        wx = weather_by_time.get(observed_at.replace(minute=0, second=0, microsecond=0))
         if wx:
             row["weather"] = {
                 "temperature_c": wx.temperature_c,
@@ -66,11 +44,15 @@ def _iter_rows(db, route_types: dict, weather_by_time: dict) -> Iterator[dict]:
 
 def main():
     with SessionLocal() as db:
-        route_types = {
-            route.route_id: route.route_type for route in db.scalars(select(Route)).all()
-        }
+        rows, summary = sample_training_rows(db, get_settings())
         weather_by_time = _weather_by_hour(db)
-        print(train_rows(_iter_rows(db, route_types, weather_by_time), get_settings().model_path))
+        print(
+            "Training sample: "
+            f"{summary['rows']} rows from {summary['cells']} cells "
+            f"({summary['days']} days, vehicle types {summary['vehicle_types']}, "
+            f"hours {summary['hours']}); {summary['available_rows']} usable events available"
+        )
+        print(train_rows(_iter_rows(rows, weather_by_time), get_settings().model_path))
 
 
 if __name__ == "__main__":

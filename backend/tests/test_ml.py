@@ -1,6 +1,8 @@
+import random
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pytest
 
 import app.ml as ml
@@ -128,27 +130,44 @@ def test_chronological_split_rejects_invalid_fraction():
         chronological_split([datetime(2025, 1, 1, tzinfo=UTC)], 0)
 
 
-def test_sampling_cap_limits_rows_and_keeps_most_recent(tmp_path, monkeypatch):
+def test_training_uses_every_row_without_a_recency_slice(tmp_path, monkeypatch):
     monkeypatch.setattr(ml, "MINIMUM_ROWS", 40)
-    monkeypatch.setattr(ml, "MAX_TRAINING_ROWS", 80)
-    # 160 learnable rows, one per hour. With the cap at 80 the model must train on
-    # only the most recent 80 (the time-ordered tail), and the reported
-    # sample_count reflects the capped sample, not the 160 inputs.
-    rows = _learnable_rows(160)
+    assert not hasattr(ml, "MAX_TRAINING_ROWS")
+    report = train_rows(_learnable_rows(200), tmp_path)
+    assert report["available"] is True
+    assert report["sample_count"] == 200
+
+
+def test_split_happens_after_sampling_and_validation_is_later(tmp_path, monkeypatch):
+    monkeypatch.setattr(ml, "MINIMUM_ROWS", 40)
+    rows = _learnable_rows(100)
+    random.Random(1).shuffle(rows)  # sampler output is not chronological
+    seen: list[datetime] = []
+    original = ml._row_features
+
+    def spy(row, known_stops=None):
+        seen.append(row["observed_at"])
+        return original(row, known_stops)
+
+    monkeypatch.setattr(ml, "_row_features", spy)
     report = train_rows(rows, tmp_path)
     assert report["available"] is True
-    assert report["sample_count"] == 80
+    validation_count = report["metrics"]["validation_count"]
+    train_times, validation_times = seen[:-validation_count], seen[-validation_count:]
+    assert len(train_times) + len(validation_times) == 100
+    assert max(train_times) < min(validation_times)
 
 
-def test_sampling_cap_discards_oldest_rows(tmp_path, monkeypatch):
-    # The cap must keep the newest rows: early rows have a label pattern that is
-    # absent from the tail, so including them would be visible. We verify the
-    # training sample count equals the cap and ignores the surplus older rows.
+def test_median_baseline_matches_training_median_mae(tmp_path, monkeypatch):
     monkeypatch.setattr(ml, "MINIMUM_ROWS", 40)
-    monkeypatch.setattr(ml, "MAX_TRAINING_ROWS", 50)
-    rows = _learnable_rows(200)
+    rows = _learnable_rows(100)
     report = train_rows(rows, tmp_path)
-    assert report["sample_count"] == 50
+    delays = [r["delay_seconds"] for r in sorted(rows, key=lambda r: r["observed_at"])]
+    split = chronological_split(delays)
+    median = float(np.median(delays[:split]))
+    expected = float(np.mean([abs(d - median) for d in delays[split:]]))
+    assert report["metrics"]["median_baseline_mae_seconds"] == pytest.approx(expected)
+    assert ml.MODEL_VERSION == "delay-extra-trees-v4-stratified"
 
 
 def test_stop_cardinality_bucketing_round_trips(tmp_path, monkeypatch):

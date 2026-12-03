@@ -15,14 +15,6 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from app.core.config import get_settings
 
 MINIMUM_ROWS = 500
-# Cap the training sample so the model reliably finishes in a few minutes on CPU
-# inside a memory-bounded (~7.75 GB) container. The full dataset (~832k rows and
-# growing) OOM-kills the estimator; training on the most recent slice keeps the
-# sparse matrix and the forest small while staying representative of current
-# conditions. The DB stream is already chronological, but we re-sort defensively
-# and keep the last MAX_TRAINING_ROWS rows, so the chronological train/validation
-# split below is applied AFTER sampling and still has no time leakage.
-MAX_TRAINING_ROWS = 150_000
 # Bound one-hot stop_id cardinality. The live data has ~5,119 distinct stop_id
 # values, which dominate the sparse feature width and the forest's memory. We
 # keep only the most frequent stops (by training-sample frequency) and bucket the
@@ -36,7 +28,7 @@ _STOP_OTHER = "other"
 # features plus the top stops, chronological split, baseline-beating publish
 # gate) is unchanged; only the sample size, stop cardinality, and forest size are
 # reduced so the real training run completes quickly within the VM.
-MODEL_VERSION = "delay-extra-trees-v3-sampled"
+MODEL_VERSION = "delay-extra-trees-v4-stratified"
 
 
 def make_features(
@@ -148,13 +140,6 @@ def train_rows(rows: Iterable[dict], model_dir: str | Path) -> dict:
             "sample_count": len(valid),
         }
 
-    # Cap the sample to the most recent MAX_TRAINING_ROWS rows. ``valid`` is
-    # chronologically sorted, so slicing the tail keeps the latest, time-ordered
-    # observations; the chronological split below is applied AFTER this sampling,
-    # preserving the no-leakage guarantee.
-    if len(valid) > MAX_TRAINING_ROWS:
-        valid = valid[-MAX_TRAINING_ROWS:]
-
     target = np.asarray([float(r["delay_seconds"]) for r in valid])
     split = chronological_split([r["observed_at"] for r in valid])
     # Determine the frequent stops from the TRAINING portion only (no peeking at
@@ -174,6 +159,7 @@ def train_rows(rows: Iterable[dict], model_dir: str | Path) -> dict:
 
     baseline_value = float(np.mean(train_y))
     baseline = np.full_like(valid_y, baseline_value)
+    median_baseline = np.full_like(valid_y, float(np.median(train_y)))
     # A small, shallow forest keeps peak memory low and training to a few minutes
     # on CPU. n_jobs=1 keeps peak memory bounded: parallel workers would each
     # hold a copy of the sparse training matrix, multiplying memory use.
@@ -196,6 +182,7 @@ def train_rows(rows: Iterable[dict], model_dir: str | Path) -> dict:
         if len(valid_y) > 1 and np.var(valid_y) > 0
         else None,
         "baseline_mae_seconds": baseline_mae,
+        "median_baseline_mae_seconds": float(mean_absolute_error(valid_y, median_baseline)),
         "validation_count": len(valid_y),
         "model_beats_baseline": model_mae < baseline_mae,
     }
