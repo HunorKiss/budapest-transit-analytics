@@ -159,3 +159,4 @@ Tests use local fixtures and do not require provider credentials. GitHub Actions
 - The static importer refreshes schedule reference data in place; historical schedule versioning is not retained.
 - Scheduled weather archive collection is not configured; weather is imported on demand.
 - BKK Alerts are not persisted; PostGIS is not used (plain latitude/longitude columns).
+- Delay analytics are aggregated inside the database (SQL `GROUP BY`), so memory use does not grow with table size. Medians are true medians (`percentile_cont` on PostgreSQL); the overview median previously returned the upper-middle element.
