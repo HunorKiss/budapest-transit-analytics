@@ -33,8 +33,10 @@ def _insert_ignoring_duplicates(db: Session, table, rows: list[dict[str, Any]]) 
         insert(table)
         .values(rows)
         .on_conflict_do_nothing(index_elements=["vehicle_id", "observed_at"])
+        # rowcount is -1 for this statement on psycopg; count the inserted rows instead.
+        .returning(table.c.vehicle_id)
     )
-    return result.rowcount or 0
+    return len(result.all())
 
 
 def _store_vehicle_positions(db: Session, rows: list[dict[str, Any]]) -> int:

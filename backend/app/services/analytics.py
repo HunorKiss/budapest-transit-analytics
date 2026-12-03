@@ -1,7 +1,7 @@
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Float, case, cast, func, select
+from sqlalchemy import Float, case, cast, func, literal_column, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -183,7 +183,9 @@ def _dimension_column(table, dimension: str):
         return table.local_hour
     if dimension == "date":
         return table.local_date
-    return func.coalesce(getattr(table, dimension), "unknown")
+    # Inline the fallback: two bound parameters would make PostgreSQL see the SELECT and
+    # GROUP BY expressions as different and reject the query.
+    return func.coalesce(getattr(table, dimension), literal_column("'unknown'"))
 
 
 def _rollup_query(dimension: str, threshold: int):
