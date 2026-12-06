@@ -1,0 +1,21 @@
+# Serving image for the Render web service. Build context: the repository root, so the
+# published model in ml/artifacts can be copied in (Render's Docker services cannot read
+# files outside their root directory). Local equivalent:
+#   docker build -f Dockerfile.render -t bta-render .
+FROM python:3.12-slim
+WORKDIR /app
+# libgomp1 is the OpenMP runtime that XGBoost needs on Debian slim.
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY backend/requirements.lock .
+# PyTorch is only needed for training (a DNN model is served with NumPy), so leave it out.
+RUN grep -v '^torch==' requirements.lock > requirements-serve.txt \
+    && pip install --no-cache-dir --default-timeout=120 --retries 8 -r requirements-serve.txt
+COPY backend/app ./app
+COPY backend/scripts ./scripts
+COPY backend/alembic ./alembic
+COPY backend/alembic.ini ./alembic.ini
+COPY backend/start-web-with-collector.sh ./start-web-with-collector.sh
+COPY ml/artifacts/delay_model.joblib ml/artifacts/evaluation.json ./ml/artifacts/
+ENV MODEL_PATH=/app/ml/artifacts
+CMD ["sh", "start-web-with-collector.sh"]

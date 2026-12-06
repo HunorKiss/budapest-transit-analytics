@@ -127,3 +127,36 @@ def test_prediction_for_excluded_vehicle_type_is_a_clear_422(monkeypatch):
         assert "constant 0" in response.json()["detail"]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_prediction_without_weather_when_the_forecast_is_unavailable(monkeypatch, caplog):
+    import httpx
+
+    import app.api as api_module
+
+    class FailingWeather:
+        async def current(self):
+            raise httpx.ConnectTimeout("timed out")
+
+    seen = {}
+
+    def fake_predict(route_id, stop_id, stop_sequence, at, weather, vehicle_type):
+        seen["weather"] = weather
+        return {"predicted_delay_seconds": 42.0, "route_id": route_id, "weather": weather}
+
+    client = _client_with_events()
+    try:
+        monkeypatch.setattr(api_module, "read_model_status", lambda: {"available": True})
+        monkeypatch.setattr(api_module, "WeatherClient", FailingWeather)
+        monkeypatch.setattr(api_module, "predict_delay", fake_predict)
+        with caplog.at_level("WARNING", logger="app.api"):
+            response = client.get("/api/v1/predictions/delay?route_id=r1")
+        assert response.status_code == 200
+        assert response.json()["predicted_delay_seconds"] == 42.0
+        assert seen == {"weather": None}
+        assert "ConnectTimeout" in caplog.text
+
+        weather = client.get("/api/v1/weather/current")
+        assert weather.status_code == 503
+    finally:
+        app.dependency_overrides.clear()

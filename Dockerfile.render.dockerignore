@@ -1,0 +1,11 @@
+# Build context of Dockerfile.render is the repository root: send only what the image needs.
+*
+!backend/requirements.lock
+!backend/app
+!backend/scripts
+!backend/alembic
+!backend/alembic.ini
+!backend/start-web-with-collector.sh
+!ml/artifacts/delay_model.joblib
+!ml/artifacts/evaluation.json
+**/__pycache__

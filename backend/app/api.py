@@ -1,6 +1,8 @@
+import logging
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -22,6 +24,13 @@ from app.services.analytics import aggregate_delays, list_routes, overview
 from app.services.weather import WeatherClient, weather_at
 
 router = APIRouter(prefix="/api/v1")
+logger = logging.getLogger("app.api")
+
+
+def _log_weather_failure(context: str, exc: Exception) -> None:
+    """Log why Open-Meteo failed: exception type and HTTP status only, never the URL."""
+    status = f" HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else ""
+    logger.warning("Open-Meteo request failed for %s (%s%s)", context, type(exc).__name__, status)
 
 
 @router.get("/health")
@@ -246,6 +255,7 @@ async def current_weather():
     try:
         return await WeatherClient().current()
     except Exception as exc:
+        _log_weather_failure("current weather", exc)
         raise HTTPException(
             status_code=503, detail="Weather provider is temporarily unavailable"
         ) from exc
@@ -297,9 +307,14 @@ async def prediction_delay(
                 "for it, so there is nothing to predict."
             ),
         )
+    # Weather is an optional input: without a forecast the prediction is made without
+    # weather features (as in training when no weather row exists), not refused.
     try:
-        forecast = await WeatherClient().current()
-        weather = weather_at(forecast, requested_time)
+        weather = weather_at(await WeatherClient().current(), requested_time)
+    except Exception as exc:
+        _log_weather_failure("prediction", exc)
+        weather = None
+    try:
         return predict_delay(
             route_id,
             stop_id,
