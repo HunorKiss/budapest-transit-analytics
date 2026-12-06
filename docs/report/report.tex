@@ -209,6 +209,9 @@ After \code{docker compose up -d} the dashboard runs at \code{http://localhost:5
 \item \textbf{Data Sources.} BKK key status (the key itself is never shown), the time of the latest vehicle position, the most recent collection runs with status and record count, the Open-Meteo variables, and the required attributions.
 \end{itemize}
 
+\section{Online deployment}
+The application is also available on the web at \url{https://budapest-transit-analytics.vercel.app/}, with the frontend hosted on Vercel and the backend and the PostgreSQL database on Render. The backend runs on Render's Free plan and sleeps after 15 minutes without visitors, so the first request can take about a minute.
+
 \section{Data sources and attribution}
 \begin{tabular}{@{}lp{11.2cm}@{}}
 \toprule
