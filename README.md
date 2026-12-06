@@ -24,7 +24,7 @@ For the full technical write-up (features, user guide, data, architecture, train
 | Training sample | 149,909 rows, stratified over 276 cells (local date, vehicle type, local hour). |
 | Served model | `delay-v6-xgboost` (depth 8, learning rate 0.03), trained 2026-12-05 12:18 UTC on a chronological 64/16/20% split. Test MAE 78.6 s against 83.7 s (per-line median) and 94.2 s (per-line mean); R² 0.04 on the test window. |
 | Cross-validation (reference) | Trips kept together, 4 folds: XGBoost 86.9 ± 3.0 s, neural network 87.7 ± 3.0 s, ExtraTrees 100.4 ± 2.9 s, per-line median 96.9 ± 3.6 s, per-line mean 104.5 ± 3.3 s MAE. R² about 0.15. |
-| Tests | Backend 142 passed (in the `api` image); frontend checks pass; Ruff reports 12 line-length findings (see Testing and quality). |
+| Tests | Backend 144 passed (in the `api` image); frontend checks pass; Ruff reports 12 line-length findings (see Testing and quality). |
 
 The test window of the served model (Friday evening and Saturday morning) has smaller delays than the rest of the data, so its MAE is not comparable with the cross-validation (documentation.md §11.8, §11.10).
 
@@ -204,7 +204,7 @@ To stop: Ctrl+C in the terminals, `$PG/pg_ctl -D /opt/homebrew/var/postgresql@16
 
 ## Deployment: API on Render, dashboard on Vercel
 
-The online version serves the collected history and the published model; it runs no collector (a Render Background Worker is not available on the Free plan, and the schedule tables it needs would exceed the 1 GB Free database). The Live Map therefore stays empty and the header shows "Awaiting feed". Rehearsed locally on 2026-12-06 with the same restore filter, a plain `postgresql://` URL, `MODEL_PATH=../ml/artifacts` and a non-local `CORS_ORIGINS`.
+The online version serves the collected history and the published model, plus live vehicle positions from a **positions-only collector** that runs as a second process in the same web service (`backend/start-web-with-collector.sh`). A Render Background Worker is not available on the Free plan, and the schedule tables needed to compute delays would exceed the 1 GB Free database, so the online collector stores `VehiclePositions.pb` only: the Live Map shows vehicles with "Delay unavailable", and no new delay events are added. The Free web service sleeps after 15 minutes without visitors, and the collector sleeps with it. Rehearsed locally on 2026-12-06 with the same restore filter, a plain `postgresql://` URL, `MODEL_PATH=../ml/artifacts`, a non-local `CORS_ORIGINS` and the start script (API about 270 MB and collector about 105 MB resident on macOS).
 
 1. **Model in the repo.** Render builds from Git, and `ml/artifacts/` is git-ignored. Add only the two files the API serves, as a deliberate exception (1.2 MB):
    ```bash
@@ -221,9 +221,9 @@ The online version serves the collected history and the published model; it runs
 3. **API (Render → New → Web Service)** from this repository, branch `main`, same region, plan Free:
    - Root Directory: `backend`
    - Build Command: `pip install --upgrade pip && grep -v '^torch==' requirements.lock > /tmp/requirements-render.txt && pip install -r /tmp/requirements-render.txt` (PyTorch is only needed for training)
-   - Start Command: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+   - Start Command: `sh start-web-with-collector.sh` (migrations, then the API and the collector as two processes; the collector restarts if it exits). Without live positions: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
    - Health Check Path: `/api/v1/health`
-   - Environment: `PYTHON_VERSION=3.12.13`, `DATABASE_URL=<Internal Database URL>` (a plain `postgresql://` URL is rewritten to psycopg 3), `MODEL_PATH=../ml/artifacts`, `EVENT_RETENTION_DAYS=400` (keeps the November days inside the overview window), `CORS_ORIGINS` (step 5), optionally `BKK_API_KEY` (only reported as configured; the API never calls BKK).
+   - Environment: `PYTHON_VERSION=3.12.13`, `DATABASE_URL=<Internal Database URL>` (a plain `postgresql://` URL is rewritten to psycopg 3), `MODEL_PATH=../ml/artifacts`, `BKK_API_KEY` (used only by the collector), `COLLECT_FEEDS=VehiclePositions.pb`, `EVENT_RETENTION_DAYS=400` (keeps the November days in the overview window and stops the collector's daily cleanup from dropping them), `CORS_ORIGINS` (step 5).
    - Check: `https://<service>.onrender.com/api/v1/predictions/model-status` returns `"available": true` and `delay-v6-xgboost`.
 4. **Dashboard (Vercel → Add New → Project)** from this repository: Framework Preset Vite, Root Directory `frontend`, Build Command `npm run build`, Output Directory `dist`, Environment Variable `VITE_API_URL=https://<service>.onrender.com/api/v1`. Vite builds the value in, so redeploy after changing it.
 5. **CORS:** set `CORS_ORIGINS` on Render to the Vercel production domain, for example `https://<project>.vercel.app` (comma-separated, no `*`; Vercel preview URLs are not covered).
@@ -232,7 +232,7 @@ Free-plan limits ([Render docs](https://render.com/docs/free)): the web service 
 
 ## Configuration
 
-Settings come from the project-root `.env`. Main keys: `DATABASE_URL`, `CORS_ORIGINS` (comma-separated browser origins allowed to call the API), `BKK_API_KEY`, `BKK_BASE_URL`, `BKK_POLL_INTERVAL_SECONDS` (minimum 5), `DELAY_THRESHOLD_SECONDS` (default 60), `OPEN_METEO_BASE_URL`, `OPEN_METEO_ARCHIVE_URL`, `BUDAPEST_LATITUDE`/`BUDAPEST_LONGITUDE`, `TIMEZONE`, `WEATHER_CACHE_TTL_SECONDS`, `GTFS_URL`, `RETENTION_DAYS` (weather only), `MODEL_PATH`, plus the delay-storage keys listed in `.env.example`: `DELAY_MIN_SECONDS`/`DELAY_MAX_SECONDS`, `EVENT_RETENTION_DAYS` (30), `ROLLUP_RETENTION_DAYS` (365), `VEHICLE_POSITION_RETENTION_HOURS` (2), `PARTITION_AHEAD_DAYS`, `OCCURRED_GRACE_SECONDS`, `HOUSEKEEPING_INTERVAL_SECONDS`, `UPSERT_CHUNK_SIZE`, `SAMPLING_RATES`, `SAMPLING_DEFAULT_RATE`, `SAMPLING_CELL_DAILY_CAP`, `TRAIN_MAX_ROWS`, `TRAIN_CELL_CAP`, `TRAIN_LOOKBACK_DAYS`, `TRAIN_EXCLUDED_VEHICLE_TYPES` (default `1,4`: metro and ferry report a constant 0 delay, so they are never trained on or predicted) and the `READY_*` thresholds. Never place the BKK key in `VITE_*` variables. `.env` is git-ignored.
+Settings come from the project-root `.env`. Main keys: `DATABASE_URL`, `CORS_ORIGINS` (comma-separated browser origins allowed to call the API), `COLLECT_FEEDS` (feeds the collector stores; default both), `BKK_API_KEY`, `BKK_BASE_URL`, `BKK_POLL_INTERVAL_SECONDS` (minimum 5), `DELAY_THRESHOLD_SECONDS` (default 60), `OPEN_METEO_BASE_URL`, `OPEN_METEO_ARCHIVE_URL`, `BUDAPEST_LATITUDE`/`BUDAPEST_LONGITUDE`, `TIMEZONE`, `WEATHER_CACHE_TTL_SECONDS`, `GTFS_URL`, `RETENTION_DAYS` (weather only), `MODEL_PATH`, plus the delay-storage keys listed in `.env.example`: `DELAY_MIN_SECONDS`/`DELAY_MAX_SECONDS`, `EVENT_RETENTION_DAYS` (30), `ROLLUP_RETENTION_DAYS` (365), `VEHICLE_POSITION_RETENTION_HOURS` (2), `PARTITION_AHEAD_DAYS`, `OCCURRED_GRACE_SECONDS`, `HOUSEKEEPING_INTERVAL_SECONDS`, `UPSERT_CHUNK_SIZE`, `SAMPLING_RATES`, `SAMPLING_DEFAULT_RATE`, `SAMPLING_CELL_DAILY_CAP`, `TRAIN_MAX_ROWS`, `TRAIN_CELL_CAP`, `TRAIN_LOOKBACK_DAYS`, `TRAIN_EXCLUDED_VEHICLE_TYPES` (default `1,4`: metro and ferry report a constant 0 delay, so they are never trained on or predicted) and the `READY_*` thresholds. Never place the BKK key in `VITE_*` variables. `.env` is git-ignored.
 
 ## Delay storage, readiness and training
 Delays are stored as one row per stop event in `delay_events` (key: service date, trip, stop sequence). The collector upserts each event on every feed snapshot, so repeated snapshots update the same row instead of appending. Only trips selected by hash-based sampling are stored, and a per-day cap per (local date, vehicle type, local hour) cell keeps hours and vehicle types balanced. On PostgreSQL the table is partitioned by service date; partitions older than `EVENT_RETENTION_DAYS` (30) are dropped, `delay_rollup_hourly` keeps hourly aggregates for `ROLLUP_RETENTION_DAYS` (365). Analytics and training use only events that have occurred. The old `delay_observations` table is renamed to `delay_observations_legacy` by migration `0003` and is never dropped automatically.
@@ -278,7 +278,7 @@ docker compose run --rm --no-deps -T -w /src -v "$PWD/backend:/src" \
   -e DATABASE_URL=sqlite:////tmp/t.db api python -m pytest -q -p no:cacheprovider
 ```
 
-Result on 2026-12-06: 142 passed (in a local environment without PyTorch, 16 model tests fail on import). The frontend typecheck, lint, format check, test (1 Vitest test) and build pass. `ruff check app tests scripts` reports 12 `E501` (line too long) findings in the model-comparison and cross-validation files; details in documentation.md §13.
+Result on 2026-12-06: 144 passed (in a local environment without PyTorch, 16 model tests fail on import). The frontend typecheck, lint, format check, test (1 Vitest test) and build pass. `ruff check app tests scripts` reports 12 `E501` (line too long) findings in the model-comparison and cross-validation files; details in documentation.md §13.
 
 `tests/test_api.py` starts the app with its lifespan, which connects to the `DATABASE_URL` from the project-root `.env`. Run the suite with `DATABASE_URL=sqlite:////tmp/t.db` (as in the command above) so it never touches a real database.
 

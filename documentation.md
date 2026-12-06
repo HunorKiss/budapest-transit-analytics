@@ -4,7 +4,7 @@ This is the technical reference for the Budapest Transit Analytics application a
 
 **Attribution:** Data source: BKK Zrt., CC BY 4.0. Weather data by [Open-Meteo](https://open-meteo.com/) (see their [terms](https://open-meteo.com/en/terms)). Map tiles © OpenStreetMap contributors.
 
-**State described here:** commit `b5343a6` plus the configurable CORS origins and `DATABASE_URL` driver rewrite of 2026-12-06 (§12.1). Checks run on 2026-12-06 are listed in §13. Measured figures in this document are labelled with the date and source of the measurement.
+**State described here:** commit `b5343a6` plus the changes of 2026-12-06 for the Render deployment: configurable CORS origins, the `DATABASE_URL` driver rewrite, `COLLECT_FEEDS` and `backend/start-web-with-collector.sh` (§12.1). Checks run on 2026-12-06 are listed in §13. Measured figures in this document are labelled with the date and source of the measurement.
 
 **Current state at a glance (checked on 2026-12-06)**
 
@@ -298,7 +298,7 @@ The collector is `backend/app/ingestion.py`, run as `python -m app.ingestion` by
 2. Repeat forever:
    1. If `HOUSEKEEPING_INTERVAL_SECONDS` (600) have passed, run **housekeeping** (§7.9).
    2. If 24 hours have passed (also on the first iteration), run the **daily cleanup** (§7.10).
-   3. Run one **collection cycle**: download and store `VehiclePositions.pb`, then `TripUpdates.pb` (§7.2–7.8).
+   3. Run one **collection cycle**: download and store `VehiclePositions.pb`, then `TripUpdates.pb` (§7.2–7.8), limited to the feeds in `COLLECT_FEEDS` (default: both).
    4. Sleep `BKK_POLL_INTERVAL_SECONDS` (15; minimum 5).
 
 The sleep is added after the cycle, so the effective period is processing time plus 15 s. Measured on 2026-12-03 and 2026-12-04: a TripUpdates cycle takes about 22 s at 22,000 stored rows (late morning) and 28–29 s at 28,000 rows (afternoon), giving 40–45 s between TripUpdates snapshots. Cycle times rose to 33–37 s while three cross-validation trainings were using the CPU, so they depend on the load of the machine. Over the whole collector log of 2026-12-04 and 2026-12-05 (gaps longer than 10 minutes excluded) the median time between two TripUpdates snapshots was 26 s (10th–90th percentile 17–43 s), because the snapshots are much smaller at night and in the morning (§4.3).
@@ -889,6 +889,7 @@ Read from the environment and the project-root `.env` (`backend/app/core/config.
 | `BKK_API_KEY` | empty | BKK key (server-side only; never in `VITE_*`) |
 | `BKK_BASE_URL` | `https://go.bkk.hu/api/query/v1/ws/gtfs-rt/full` | Realtime base URL |
 | `BKK_POLL_INTERVAL_SECONDS` | 15 (minimum 5) | Sleep between collection cycles |
+| `COLLECT_FEEDS` | `VehiclePositions.pb,TripUpdates.pb` | Feeds the collector downloads each cycle. `VehiclePositions.pb` alone is a positions-only collector: it needs no static schedule and computes no delays. An unknown name stops the start-up with an error |
 | `OPEN_METEO_BASE_URL`, `OPEN_METEO_ARCHIVE_URL` | Open-Meteo forecast / archive | Weather URLs |
 | `BUDAPEST_LATITUDE`, `BUDAPEST_LONGITUDE` | 47.4979, 19.0402 | Weather location |
 | `TIMEZONE` | `Europe/Budapest` | Passed to Open-Meteo |
@@ -945,7 +946,7 @@ cd frontend && npm run typecheck && npm run lint && npm run format:check && npm 
 
 Results recorded on 2026-12-06 for the working tree:
 
-- **Backend tests:** `142 passed`, run inside the `api` image, which has XGBoost and PyTorch installed:
+- **Backend tests:** `144 passed`, run inside the `api` image, which has XGBoost and PyTorch installed:
   ```bash
   docker compose run --rm --no-deps -T -w /src -v "$PWD/backend:/src" \
     -e DATABASE_URL=sqlite:////tmp/t.db api python -m pytest -q -p no:cacheprovider

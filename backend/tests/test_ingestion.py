@@ -204,6 +204,22 @@ def test_vehicle_positions_are_idempotent(factory):
         assert db.scalar(select(func.count()).select_from(VehiclePosition)) == 1
 
 
+def test_positions_only_collector_never_downloads_trip_updates(factory, monkeypatch):
+    settings = Settings(_env_file=None, collect_feeds="VehiclePositions.pb")
+    monkeypatch.setattr(ingestion, "get_settings", lambda: settings)
+    feed = gtfs_realtime_pb2.FeedMessage()
+    _trip_update(feed, "metro-1", "metro")
+    client = FakeClient(trip_updates=feed, vehicles=_vehicle_feed())
+
+    counts = asyncio.run(ingestion.collect_once(client))
+
+    assert client.fetched == ["VehiclePositions.pb"]
+    assert counts == {"vehicles": 1, "delays": 0}
+    assert _events(factory) == []
+    with factory() as db:
+        assert [run.source for run in db.scalars(select(IngestionRun))] == ["VehiclePositions.pb"]
+
+
 def test_housekeeping_prunes_positions_marks_occurred_and_refreshes_rollup(factory):
     with factory() as db:
         for vehicle_id, age in (("old", timedelta(hours=3)), ("fresh", timedelta(minutes=1))):

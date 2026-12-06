@@ -7,6 +7,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _project_root = Path(__file__).resolve().parents[3]
 _env_file = _project_root / ".env"
 
+# Realtime feeds the collector can store (BKK Alerts are not persisted).
+COLLECTABLE_FEEDS = ("VehiclePositions.pb", "TripUpdates.pb")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=_env_file, extra="ignore")
@@ -19,6 +22,9 @@ class Settings(BaseSettings):
     bkk_api_key: str = ""
     bkk_base_url: str = "https://go.bkk.hu/api/query/v1/ws/gtfs-rt/full"
     bkk_poll_interval_seconds: int = Field(default=15, ge=5)
+    # Feeds the collector downloads each cycle. "VehiclePositions.pb" alone gives a light,
+    # positions-only collector that needs no static schedule (no delays are computed).
+    collect_feeds: str = "VehiclePositions.pb,TripUpdates.pb"
     open_meteo_base_url: str = "https://api.open-meteo.com/v1/forecast"
     open_meteo_archive_url: str = "https://archive-api.open-meteo.com/v1/archive"
     budapest_latitude: float = 47.4979
@@ -71,6 +77,22 @@ class Settings(BaseSettings):
             if value.startswith(prefix):
                 return "postgresql+psycopg://" + value[len(prefix) :]
         return value
+
+    @field_validator("collect_feeds")
+    @classmethod
+    def _known_collect_feeds(cls, value: str) -> str:
+        """Fail at start-up on a typo instead of silently collecting nothing."""
+        feeds = [part.strip() for part in value.split(",") if part.strip()]
+        unknown = [feed for feed in feeds if feed not in COLLECTABLE_FEEDS]
+        if not feeds or unknown:
+            raise ValueError(
+                f"COLLECT_FEEDS must list one or more of {', '.join(COLLECTABLE_FEEDS)}"
+            )
+        return ",".join(feeds)
+
+    @property
+    def collect_feed_set(self) -> frozenset[str]:
+        return frozenset(self.collect_feeds.split(","))
 
     @property
     def cors_origin_list(self) -> list[str]:

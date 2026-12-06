@@ -98,7 +98,10 @@ def _store_delay_events(db: Session, rows: list[dict[str, Any]]) -> tuple[int, C
 async def collect_once(client: BkkClient | None = None) -> dict[str, int | str]:
     client = client or BkkClient()
     counts = {"vehicles": 0, "delays": 0}
+    enabled = get_settings().collect_feed_set
     for feed, key in (("VehiclePositions.pb", "vehicles"), ("TripUpdates.pb", "delays")):
+        if feed not in enabled:
+            continue
         started = datetime.now(UTC)
         with SessionLocal() as db:
             run = IngestionRun(source=feed, started_at=started, status="running")
@@ -193,6 +196,7 @@ async def run_collector() -> None:
             SCHEMA_RETRY_SECONDS,
         )
         await asyncio.sleep(SCHEMA_RETRY_SECONDS)
+    logger.info("Collector started; feeds: %s", get_settings().collect_feeds)
     last_housekeeping = last_cleanup = float("-inf")
     while True:
         now = loop.time()

@@ -29,6 +29,15 @@ def test_cors_origins_are_parsed_from_a_comma_separated_list():
     ]
 
 
+def test_collect_feeds_default_to_both_and_reject_unknown_names():
+    assert Settings(_env_file=None).collect_feed_set == {"VehiclePositions.pb", "TripUpdates.pb"}
+    only = Settings(_env_file=None, collect_feeds=" VehiclePositions.pb , ")
+    assert only.collect_feed_set == {"VehiclePositions.pb"}
+    for bad in ("VehiclePositions", "Alerts.pb", " , "):
+        with pytest.raises(ValueError, match="COLLECT_FEEDS"):
+            Settings(_env_file=None, collect_feeds=bad)
+
+
 def test_cors_allows_configured_origins_only():
     client = TestClient(app)
     allowed = client.get("/api/v1/health", headers={"Origin": "http://localhost:5173"})
