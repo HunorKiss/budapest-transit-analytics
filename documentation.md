@@ -4,7 +4,7 @@ This is the technical reference for the Budapest Transit Analytics application a
 
 **Attribution:** Data source: BKK Zrt., CC BY 4.0. Weather data by [Open-Meteo](https://open-meteo.com/) (see their [terms](https://open-meteo.com/en/terms)). Map tiles © OpenStreetMap contributors.
 
-**State described here:** the working tree on 2026-12-06 (commit `49dfb72` plus the uncommitted model-comparison and cross-validation changes). Checks run on 2026-12-06 are listed in §13. Measured figures in this document are labelled with the date and source of the measurement.
+**State described here:** commit `b5343a6` plus the configurable CORS origins and `DATABASE_URL` driver rewrite of 2026-12-06 (§12.1). Checks run on 2026-12-06 are listed in §13. Measured figures in this document are labelled with the date and source of the measurement.
 
 **Current state at a glance (checked on 2026-12-06)**
 
@@ -107,7 +107,7 @@ It is built as a data-science project: it covers collection, storage design, ana
 ```
 backend/
   app/
-    main.py              FastAPI app, CORS (GET only, localhost:5173), router registration
+    main.py              FastAPI app, CORS (GET only, origins from CORS_ORIGINS), router registration
     api.py               HTTP endpoints under /api/v1 (thin handlers)
     database.py          SQLAlchemy engine/session; SQLite median aggregate for tests
     models.py            ORM models (the schema in §8)
@@ -188,7 +188,7 @@ Notes:
 - **Migrations run in the API container** on every start (`alembic upgrade head`). The collector does not migrate. If it starts before the tables exist, it logs a warning and retries every 10 seconds until `delay_events`, `delay_rollup_hourly`, `vehicle_positions`, and `ingestion_runs` exist.
 - **Configuration** reaches the containers through `env_file: .env` (optional) and a `DATABASE_URL` override that points at the `db` service. `.env` is git-ignored; `.env.example` is the committed template.
 - **Frontend** is the Vite development server (`VITE_API_URL=http://localhost:8000/api/v1`). It contains no secrets.
-- **CORS:** the API allows `GET` from `http://localhost:5173` and `http://127.0.0.1:5173` only.
+- **CORS:** the API allows `GET` only, from the origins in `CORS_ORIGINS` (default `http://localhost:5173` and `http://127.0.0.1:5173`; a trailing slash is ignored).
 
 ### 4.2 Volumes and persistence
 
@@ -884,7 +884,8 @@ Read from the environment and the project-root `.env` (`backend/app/core/config.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `APP_ENV`, `APP_DEBUG` | `development`, `false` | Runtime flags |
-| `DATABASE_URL` | `sqlite:///./transit.db` (Compose overrides it with the `db` service) | SQLAlchemy URL |
+| `DATABASE_URL` | `sqlite:///./transit.db` (Compose overrides it with the `db` service) | SQLAlchemy URL. A plain `postgresql://` or `postgres://` URL (as Render issues it) is rewritten to `postgresql+psycopg://` |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins allowed to call the API (`GET` only) |
 | `BKK_API_KEY` | empty | BKK key (server-side only; never in `VITE_*`) |
 | `BKK_BASE_URL` | `https://go.bkk.hu/api/query/v1/ws/gtfs-rt/full` | Realtime base URL |
 | `BKK_POLL_INTERVAL_SECONDS` | 15 (minimum 5) | Sleep between collection cycles |
@@ -944,13 +945,13 @@ cd frontend && npm run typecheck && npm run lint && npm run format:check && npm 
 
 Results recorded on 2026-12-06 for the working tree:
 
-- **Backend tests:** `136 passed`, run inside the `api` image, which has XGBoost and PyTorch installed:
+- **Backend tests:** `142 passed`, run inside the `api` image, which has XGBoost and PyTorch installed:
   ```bash
   docker compose run --rm --no-deps -T -w /src -v "$PWD/backend:/src" \
     -e DATABASE_URL=sqlite:////tmp/t.db api python -m pytest -q -p no:cacheprovider
   ```
-  In a local virtual environment without XGBoost and PyTorch, 16 model tests fail with `ModuleNotFoundError: No module named 'xgboost'` and the other 120 pass.
-- **Ruff:** `ruff check app tests scripts` (Ruff 0.17.4) reports 12 `E501` findings (line longer than 100 characters) in the uncommitted model-comparison and cross-validation files (`app/cross_validation.py`, `app/ml.py`, `app/ml_candidates.py`, `app/services/training_data.py`, `scripts/cross_validate.py`, `scripts/train_model.py` and three test files). It was clean on 2026-12-03.
+  In a local virtual environment without PyTorch, 16 model tests fail with `ModuleNotFoundError` on import. `tests/test_api.py` starts the app lifespan, which connects to the `DATABASE_URL` of the project-root `.env`; pass `DATABASE_URL=sqlite:////tmp/t.db` so the suite never touches a real database.
+- **Ruff:** `ruff check app tests scripts` (Ruff 0.17.4) reports 12 `E501` findings (line longer than 100 characters) in the model-comparison and cross-validation files (`app/cross_validation.py`, `app/ml.py`, `app/ml_candidates.py`, `app/services/training_data.py`, `scripts/cross_validate.py`, `scripts/train_model.py` and three test files). It was clean on 2026-12-03.
 - **Frontend:** `typecheck`, `lint`, `format:check` and `build` pass; `npm test` runs 1 Vitest test, which passes.
 
 Backend tests (fixtures and in-memory SQLite, no credentials) cover: GTFS parsing and the batched import; delay calculation and classification; feed normalization; event construction, upsert idempotency, out-of-order protection, partitions, retention, occurred sweep, and rollup; deterministic per-trip sampling and quota behaviour; the collector cycle; API contracts and analytics aggregation (average and median, thresholds, filters, local-time buckets); migrations; the legacy converter; the stratified training sampler, including the exclusion of metro and ferry (and that unknown vehicle types are kept); the readiness evaluation; the cross-validated comparison (every row validated once, trips never split in grouped mode, all three models and both per-line baselines scored, per-line baselines fitted on the training fold only with fallback for unseen lines, XGBoost and the DNN stopped on the validation fold, per-epoch DNN curves, the corrected confidence interval); the ML pipeline (minimum-rows gate, three-window chronological split, comparison of ExtraTrees, XGBoost and the DNN with selection by validation MAE, per-epoch DNN logs, NumPy forward pass against a manual computation, publish gate in both directions, prediction round trip); and the HTTP 422 for excluded vehicle types.
@@ -1030,7 +1031,7 @@ docker compose cp api:/app/ml/artifacts ./ml/artifacts
 
 - The BKK key lives only in `.env` and the backend environment. It is passed to BKK as a query parameter, so the `httpx` logger is silenced and only exception types are stored.
 - The database credentials in `docker-compose.yml` are development defaults and the database port is published to the host. Do not expose these ports beyond localhost.
-- CORS allows `GET` from the local frontend origins only.
+- CORS allows `GET` from the origins listed in `CORS_ORIGINS` only (local frontend by default; add the deployed frontend domain explicitly, never `*`).
 
 ---
 

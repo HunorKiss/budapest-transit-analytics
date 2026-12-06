@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _project_root = Path(__file__).resolve().parents[3]
@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     app_env: str = "development"
     app_debug: bool = False
     database_url: str = "sqlite:///./transit.db"
+    # Comma-separated browser origins allowed by CORS (GET only), e.g. the Vercel domain.
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     bkk_api_key: str = ""
     bkk_base_url: str = "https://go.bkk.hu/api/query/v1/ws/gtfs-rt/full"
     bkk_poll_interval_seconds: int = Field(default=15, ge=5)
@@ -56,6 +58,24 @@ class Settings(BaseSettings):
     ready_min_events_per_type: int = Field(default=5000, ge=0)
     ready_required_hours: str = "4-23"
     ready_min_events_per_hour: int = Field(default=3000, ge=0)
+
+    @field_validator("database_url")
+    @classmethod
+    def _use_psycopg_driver(cls, value: str) -> str:
+        """Point plain PostgreSQL URLs (as hosting providers issue them) at psycopg 3.
+
+        SQLAlchemy maps ``postgresql://`` and ``postgres://`` to psycopg2, which is not
+        installed; the project uses psycopg 3 (``postgresql+psycopg://``).
+        """
+        for prefix in ("postgresql://", "postgres://"):
+            if value.startswith(prefix):
+                return "postgresql+psycopg://" + value[len(prefix) :]
+        return value
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Parse CORS_ORIGINS into origins; a trailing slash is dropped (browsers send none)."""
+        return [o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip()]
 
     @property
     def excluded_vehicle_type_set(self) -> frozenset[int]:
