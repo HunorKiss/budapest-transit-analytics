@@ -109,3 +109,21 @@ def test_analytics_endpoints_keep_their_json_keys():
         assert status.json()["collected_observations"] == 3
     finally:
         app.dependency_overrides.clear()
+
+
+def test_prediction_for_excluded_vehicle_type_is_a_clear_422(monkeypatch):
+    import app.api as api_module
+    from app.models import Route
+
+    client = _client_with_events()
+    try:
+        override = app.dependency_overrides[api_module.get_db]
+        session = next(override())
+        session.add(Route(route_id="5100", route_type=1))
+        session.commit()
+        monkeypatch.setattr(api_module, "read_model_status", lambda: {"available": True})
+        response = client.get("/api/v1/predictions/delay?route_id=5100")
+        assert response.status_code == 422
+        assert "constant 0" in response.json()["detail"]
+    finally:
+        app.dependency_overrides.clear()

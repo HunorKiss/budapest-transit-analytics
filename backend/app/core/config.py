@@ -43,15 +43,31 @@ class Settings(BaseSettings):
     train_max_rows: int = Field(default=150000, ge=1)
     train_cell_cap: int = Field(default=1500, ge=1)
     train_lookback_days: int | None = Field(default=None, ge=1)
+    # Vehicle types whose reported delay carries no information (metro and ferry are a
+    # constant 0 in the BKK feed). They are kept in the database but never trained on,
+    # evaluated on, or predicted.
+    train_excluded_vehicle_types: str = "1,4"
     ready_min_events_per_day: int = Field(default=5000, ge=0)
     ready_min_days: int = Field(default=14, ge=0)
     ready_min_weekday_days: int = Field(default=8, ge=0)
     ready_min_weekend_days: int = Field(default=4, ge=0)
     ready_min_events: int = Field(default=200000, ge=0)
-    ready_required_vehicle_types: str = "0,1,3,11"
+    ready_required_vehicle_types: str = "0,3,11"
     ready_min_events_per_type: int = Field(default=5000, ge=0)
     ready_required_hours: str = "4-23"
     ready_min_events_per_hour: int = Field(default=3000, ge=0)
+
+    @property
+    def excluded_vehicle_type_set(self) -> frozenset[int]:
+        """Parse TRAIN_EXCLUDED_VEHICLE_TYPES ("1,4") into a set of route types."""
+        try:
+            return frozenset(
+                int(part) for part in self.train_excluded_vehicle_types.split(",") if part.strip()
+            )
+        except ValueError:
+            raise ValueError(
+                f"Invalid TRAIN_EXCLUDED_VEHICLE_TYPES: {self.train_excluded_vehicle_types!r}"
+            ) from None
 
     @property
     def sampling_rate_map(self) -> dict[int, float]:

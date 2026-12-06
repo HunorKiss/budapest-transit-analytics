@@ -18,6 +18,7 @@ SETTINGS = Settings(
     ready_min_weekend_days=4,
     ready_min_events=1000,
     ready_required_vehicle_types="0,1,3,11",
+    train_excluded_vehicle_types="",
     ready_min_events_per_type=200,
     ready_required_hours="4-23",
     ready_min_events_per_hour=40,
@@ -151,3 +152,16 @@ def test_script_main_prints_report_using_settings(monkeypatch, capsys):
     monkeypatch.setattr(data_readiness, "get_settings", lambda: SETTINGS)
     data_readiness.main()
     assert "Verdict: READY" in capsys.readouterr().out
+
+
+def test_excluded_vehicle_types_do_not_count_towards_readiness():
+    db = Session(_engine())
+    _fill(db, _days(14))
+    settings = SETTINGS.model_copy(
+        update={"train_excluded_vehicle_types": "1", "ready_required_vehicle_types": "0,3,11"}
+    )
+    with_metro = compute_readiness(db, SETTINGS)
+    without_metro = compute_readiness(db, settings)
+    assert 1 in with_metro["events_per_vehicle_type"]
+    assert 1 not in without_metro["events_per_vehicle_type"]
+    assert without_metro["total_events"] < with_metro["total_events"]

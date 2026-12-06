@@ -1511,11 +1511,18 @@ function PredictionsPage({
     observations_required: number
     collected_observations: number
     version?: string
+    excluded_vehicle_types?: number[]
     metrics?: Record<string, unknown>
   }
   routes: Route[]
   stops: TransitStop[]
 }) {
+  // Vehicle types without usable delay data (metro, ferry) are not offered.
+  const predictableRoutes = routes.filter(
+    (route) =>
+      route.route_type === null ||
+      !(model?.excluded_vehicle_types ?? []).includes(route.route_type),
+  )
   const [routeId, setRouteId] = useState('')
   const [stopId, setStopId] = useState('')
   const [at, setAt] = useState(() =>
@@ -1567,7 +1574,7 @@ function PredictionsPage({
           </h2>
           <p>
             {model?.reason ||
-              'Predictions become available after a chronological validation confirms the model performs better than a historical average baseline.'}
+              'Predictions become available after a chronological validation confirms the model performs better than the historical average delay of each line.'}
           </p>
           <div className="progress-track">
             <span style={{ width: `${progress}%` }} />
@@ -1611,7 +1618,7 @@ function PredictionsPage({
               }}
             >
               <option value="">Select a line</option>
-              {routes.map((route) => (
+              {predictableRoutes.map((route) => (
                 <option key={route.route_id} value={route.route_id}>
                   {route.short_name || route.route_id} ·{' '}
                   {route.long_name || 'Route'}
@@ -1693,7 +1700,8 @@ function PredictionsPage({
         <span>
           Predictions will only be shown after a chronological holdout
           evaluation. No estimated delay is presented as a confirmed realtime
-          measurement.
+          measurement. Metro and ferry lines are not offered: BKK reports a
+          constant 0 delay for them, so there is nothing to predict.
         </span>
       </div>
     </>

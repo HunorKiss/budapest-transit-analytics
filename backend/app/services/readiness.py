@@ -2,7 +2,7 @@
 import math
 from datetime import date
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -29,6 +29,13 @@ def parse_int_list(value: str) -> list[int]:
 
 def compute_readiness(db: Session, settings: Settings, today: date | None = None) -> dict:
     """Evaluate the READY_* thresholds over occurred events. Missing data is never invented."""
+    # Vehicle types that are excluded from training do not count towards readiness.
+    usable = [DelayEvent.occurred.is_(True)]
+    excluded = settings.excluded_vehicle_type_set
+    if excluded:
+        usable.append(
+            or_(DelayEvent.vehicle_type.is_(None), DelayEvent.vehicle_type.not_in(excluded))
+        )
     rows = db.execute(
         select(
             DelayEvent.local_date,
@@ -36,7 +43,7 @@ def compute_readiness(db: Session, settings: Settings, today: date | None = None
             DelayEvent.local_hour,
             func.count(),
         )
-        .where(DelayEvent.occurred.is_(True))
+        .where(*usable)
         .group_by(DelayEvent.local_date, DelayEvent.vehicle_type, DelayEvent.local_hour)
     ).all()
 

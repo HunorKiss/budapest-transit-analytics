@@ -1,7 +1,12 @@
 FROM python:3.12-slim
 WORKDIR /app
+# libgomp1 is the OpenMP runtime that XGBoost needs on Debian slim.
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.lock .
-RUN pip install --no-cache-dir -r requirements.lock
+# CPU-only PyTorch build (no CUDA libraries) from the official CPU wheel index.
+RUN pip install --no-cache-dir --default-timeout=120 --retries 8 \
+    --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.lock
 COPY app ./app
 COPY scripts ./scripts
 COPY alembic ./alembic

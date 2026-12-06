@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.database import get_db
+from app.ml import UnsupportedVehicleType, excluded_vehicle_types
 from app.ml import model_status as read_model_status
 from app.ml import predict as predict_delay
 from app.models import (
@@ -287,10 +288,18 @@ async def prediction_delay(
         raise HTTPException(
             status_code=503, detail=status.get("reason", "No evaluated model is available")
         )
+    route = db.get(Route, route_id)
+    if route is not None and route.route_type in excluded_vehicle_types():
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "No delay prediction for this vehicle type: BKK reports a constant 0 delay "
+                "for it, so there is nothing to predict."
+            ),
+        )
     try:
         forecast = await WeatherClient().current()
         weather = weather_at(forecast, requested_time)
-        route = db.get(Route, route_id)
         return predict_delay(
             route_id,
             stop_id,
@@ -299,6 +308,8 @@ async def prediction_delay(
             weather,
             route.route_type if route else None,
         )
+    except UnsupportedVehicleType as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:

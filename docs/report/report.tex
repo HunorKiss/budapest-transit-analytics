@@ -1,0 +1,230 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,booktabs,enumitem,xcolor,tikz,pgfplots,hyperref}
+\usepackage[margin=2.1cm]{geometry}
+\usetikzlibrary{arrows.meta,positioning}
+\pgfplotsset{compat=1.16}
+\setlist{nosep,leftmargin=1.2em}
+\hypersetup{hidelinks}
+\setlength{\parindent}{0pt}\setlength{\parskip}{3pt}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\tikzset{b/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,minimum height=8mm,inner sep=3pt,fill=#1},
+a/.style={-{Stealth[length=2mm]}}}
+\pgfplotsset{s/.style={width=\linewidth,height=4.3cm,ybar,bar width=4pt,ymajorgrids,
+tick label style={font=\scriptsize},label style={font=\scriptsize},title style={font=\small},
+legend style={font=\scriptsize,draw=none,fill=none},enlarge x limits=0.1}}
+\begin{document}
+\begin{titlepage}
+\centering\vspace*{3.5cm}
+{\Huge\bfseries Budapest Transit Analytics\par}\vspace{6pt}
+{\large Collecting, analysing and predicting public-transport delays\\from official BKK data\par}
+\vspace{1.2cm}\rule{0.6\linewidth}{0.6pt}\vspace{1.2cm}\par
+\begin{tabular}{rl}
+\textbf{Name:} & Kiss Hunor\\
+\textbf{Neptun code:} & FJJAFI\\
+\textbf{Course:} & AI in practice\\
+\textbf{Assignment:} & Semester project
+\end{tabular}
+\vfill {\small December 2026}
+\end{titlepage}
+
+\section{Purpose and result}
+BKK publishes real-time vehicle and trip-update feeds for Budapest, but no history. This project builds the missing pipeline end to end: it \textbf{collects} the official feeds, \textbf{stores} them compactly, \textbf{analyses} delays by line, stop, hour and date, and \textbf{predicts} the delay of a route at a given time with a machine-learning model. Nothing is fabricated: an unknown delay is never stored as zero, and vehicle position is never used to infer delay. A model is published only after it beats a baseline on a later, held-out time window.
+
+\textbf{Result (state on 5 December, after collection stopped):}
+\begin{itemize}
+\item A containerised system of four services with a six-page dashboard and 15 REST endpoints.
+\item Static schedule imported: 376 routes, 6\,277 stops, 291\,697 trips, 5.97\,M stop times.
+\item 496\,277 occurred delay events from five collection days (13--14 Nov, 3--5 Dec); 440\,130 of them are usable for modelling once metro and ferry are excluded. At this size most analytics queries answer in 0.005--0.10\,s, medians in 0.17--0.29\,s and stop-level queries in about 0.5\,s; the last two read the event table, so they grow with the data.
+\item Delay model: ExtraTrees, XGBoost and a deep neural network (DNN, 512-256-128) were compared with 4-fold cross-validation against the mean and the median delay of each line. With the trips kept together, XGBoost reached an MAE of 86.9\,s and the DNN 87.7\,s, against 96.9\,s for the line median and 104.5\,s for the line mean (ExtraTrees 100.4\,s); both beat the line median in all four folds. XGBoost serves the prediction endpoint. Only five days of data exist, so the result demonstrates the method and will need to be improved further on more data.
+\end{itemize}
+
+\section{Technology}
+\begin{tabular}{@{}lp{12.2cm}@{}}
+\toprule
+Backend & Python 3.12, FastAPI, SQLAlchemy 2, Alembic, httpx, Pydantic Settings\\
+Data & PostgreSQL 16 (daily partitions), GTFS static, GTFS-Realtime (protobuf)\\
+Machine learning & scikit-learn (ExtraTrees, DictVectorizer), XGBoost, PyTorch (training), NumPy, joblib\\
+Frontend & React 18, TypeScript, Vite, TanStack Query, Leaflet, Recharts, Tailwind CSS\\
+Infrastructure & Docker Compose (4 services, 2 named volumes), GitHub Actions CI\\
+Quality & pytest (136 tests), Ruff, ESLint, Vitest\\
+\bottomrule
+\end{tabular}
+
+\section{Architecture, containers and endpoints}
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=6mm and 11mm]
+\node[b=blue!10] (bkk) at (0,0) {BKK GTFS-Realtime\\VehiclePositions\\TripUpdates};
+\node[b=green!15] (col) at (4.4,0) {\textbf{collector}\\\code{app.ingestion}};
+\node[b=orange!25] (db) at (8.8,0) {\textbf{db}: PostgreSQL 16\\vol. \code{transit-db} :5432};
+\node[b=blue!10] (ext) at (13.2,0) {Open-Meteo,\\BKK GTFS ZIP};
+\node[b=green!15] (api) at (8.8,-2.5) {\textbf{api}: FastAPI + Alembic\\vol. \code{model-artifacts} :8000};
+\node[b=white,dashed] (scr) at (13.2,-2.5) {operator scripts\\(\code{exec} in api)};
+\node[b=purple!12] (web) at (4.4,-2.5) {\textbf{web}: React\\Vite :5173};
+\node[b=white] (br) at (0,-2.5) {Browser};
+\draw[a] (bkk)--node[above,font=\tiny]{key, HTTPS}(col);
+\draw[a] (col)--node[above,font=\tiny]{upsert}(db);
+\draw[a] (api)--node[right,font=\tiny]{SQL}(db);
+\draw[a] (web)--node[above,font=\tiny]{REST}(api);
+\draw[a] (br)--(web);
+\draw[a,dashed] (ext)--(scr);
+\draw[a,dashed] (scr)--(api);
+\end{tikzpicture}
+\caption{Architecture. Only the collector writes real-time data; the API also hosts the one-off import, training and readiness scripts.}
+\end{figure}
+
+\begin{tabular}{@{}llp{7.6cm}l@{}}
+\toprule
+Service & Image & Role & Restart\\\midrule
+\code{db} & postgres:16-alpine & all data; healthcheck gates the others & --\\
+\code{api} & backend (Python 3.12) & migrations at start, REST API, scripts & unless-stopped\\
+\code{collector} & same backend image & ingestion loop, separate from the API & unless-stopped\\
+\code{web} & node:22 (Vite dev) & React dashboard & --\\\bottomrule
+\end{tabular}
+
+\smallskip All endpoints are \code{GET} under \code{/api/v1}:\\[2pt]
+\begin{tabular}{@{}lp{9.5cm}@{}}
+\toprule
+\code{/health}, \code{/system/data-status} & liveness; key configured, feed freshness, latest ingestion runs\\
+\code{/vehicles}, \code{/routes}, \code{/stops} & latest position per vehicle (10 min) with delay if known; schedule data\\
+\code{/analytics/overview} & network KPIs\\
+\code{/analytics/delays} & latest occurred events\\
+\code{.../by-line | by-stop | by-hour | by-date} & aggregates; filters: route, type, stop, dates, hour, weekday, average/median\\
+\code{/weather/current}, \code{/weather/history} & Open-Meteo data (history $\leq$ 32 days)\\
+\code{/predictions/model-status} & evaluation report of the published model\\
+\code{/predictions/delay} & predicted delay; 503 until a validated model exists, 422 for metro and ferry lines\\
+\bottomrule
+\end{tabular}
+
+\section{Data collection}
+The collector runs in a loop: one cycle, then 15\,s sleep. In the 5\,192 cycles of its log (3--5 December) a cycle stored 11--1\,616 vehicle positions (median 708) and downloaded 3\,332--149\,002 stop-time updates (median 62\,824), depending on the time of day; on 4--5 December the median time between two TripUpdates snapshots was 26\,s (17--43\,s for the 10th--90th percentile). Each snapshot is processed as in Figure~2.
+
+\begin{figure}[h]\centering
+\resizebox{\linewidth}{!}{\begin{tikzpicture}[node distance=4mm,every node/.style={text width=2.15cm}]
+\node[b=blue!10] (1) {Download\\feeds};
+\node[b=white,right=of 1] (2) {Normalise\\delay, stop time, service date};
+\node[b=white,right=of 2] (3) {Trip sampling\\hash(trip)\,$<$\,rate};
+\node[b=white,right=of 3] (4) {Cell quota\\$\leq$8000 new events};
+\node[b=orange!25,right=of 4] (5) {Upsert\\1 row per stop event};
+\node[b=green!15,right=of 5] (6) {Housekeeping\\rollup, retention};
+\foreach \i/\j in {1/2,2/3,3/4,4/5,5/6} \draw[a] (\i)--(\j);
+\end{tikzpicture}}
+\caption{Collection pipeline.}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{Normalisation.} The event time (departure, else arrival) and the service date (trip start date) come from the feed. The feed's own delay field would be used first, but none of the 93\,023 stop-time updates of a snapshot taken on 5 December carried one, and in all 506\,397 stored events (occurred or not) the delay equals the reported event time minus the scheduled time from the static GTFS schedule. Metro and ferry rows are all flagged \code{NO\_DATA} by BKK (timetable time only), which is why their computed delay is always 0. A row without an event time or schedule match is skipped, never stored as zero; delays outside $-30$\,min\,\ldots\,$+2$\,h are dropped, not clamped.
+\item \textbf{Trip sampling.} A trip is kept if a stable hash of its id is below the keep rate of its vehicle type: metro, tram, rail, ferry 100\%, trolleybus 50\%, bus 15\% (buses are 71\% of the rows of a TripUpdates snapshot). Whole trips are kept, so they keep updating.
+\item \textbf{Time-of-day quota.} At most 8\,000 \emph{new} events per (local date, vehicle type, local hour), so busy hours cannot crowd out quiet ones.
+\item \textbf{Upsert.} One row per stop event (service date, trip, stop sequence) in a table partitioned by day. Newer snapshots overwrite the delay, so the stored value converges to BKK's last report for that stop.
+\item \textbf{Housekeeping} (every 10\,min): events whose stop time is more than 5\,min old become \emph{occurred}; an hourly rollup table is rebuilt; partitions are created. Daily: event partitions older than 30 days and rollups older than 365 days are dropped. Vehicle positions live 2 hours.
+\item \textbf{Other sources.} The GTFS ZIP (6\,M stop times) provides the expected schedule for all the trips; hourly weather is imported on demand from Open-Meteo.
+\end{itemize}
+
+\section{Training data and its distribution}
+Only \emph{occurred} events inside the delay bounds are usable, and metro and ferry are left out (their delay is always 0, see Section~\ref{sec:model}). A stratified sampler groups the remaining events into cells (local date, vehicle type, local hour) and finds the largest per-cell level $L\le 1\,500$ that keeps the total within 150\,000 rows; small cells keep everything, large cells are cut to $L$ (here $L=689$ over 276 cells). The figure and the text describe the final data set (collection stopped on 5 December at 11:30): \textbf{496\,277 occurred events, 440\,130 of them without metro and ferry, and the 149\,909-row training sample} used for every model in Section~\ref{sec:model}.
+
+\begin{figure}[h]\centering
+\begin{minipage}{0.49\linewidth}
+\begin{tikzpicture}\begin{axis}[s,title={(a) Share by vehicle type (\%)},xtick={0,...,4},xticklabels={Bus,Tram,Trolley,Metro,HÉV},legend pos=north east]
+\addplot coordinates {(0,71.0)(1,16.8)(2,6.8)(3,3.3)(4,0.8)};
+\addplot coordinates {(0,37.1)(1,35.9)(2,10.5)(3,11.3)(4,5.2)};
+\addplot coordinates {(0,31.2)(1,27.7)(2,24.0)(3,0.0)(4,17.2)};
+\legend{Feed,Stored,Training}
+\end{axis}\end{tikzpicture}\end{minipage}\hfill
+\begin{minipage}{0.49\linewidth}
+\begin{tikzpicture}\begin{axis}[s,bar width=5pt,title={(b) Target: delay (\%)},xtick={0,...,5},xticklabels={$<$-300,-300..-60,$\pm$60,60..300,300..900,$>$900},x tick label style={rotate=35,anchor=east,font=\tiny},legend pos=north east]
+\addplot coordinates {(0,0.5)(1,2.1)(2,42.3)(3,44.7)(4,8.8)(5,1.6)};
+\addplot coordinates {(0,0.3)(1,2.0)(2,46.0)(3,44.2)(4,6.6)(5,0.9)};
+\legend{Stored,Training}
+\end{axis}\end{tikzpicture}\end{minipage}
+
+\begin{tikzpicture}\begin{axis}[s,height=4.2cm,bar width=3pt,title={(c) Events per Budapest-local hour (thousands)},xtick distance=1,xmin=-0.7,xmax=23.7,legend pos=north west]
+\addplot coordinates {(0,4.2)(1,1.9)(2,2.4)(3,2.0)(4,4.1)(5,9.2)(6,13.1)(7,15.6)(8,15.1)(9,17.2)(10,27.6)(11,28.2)(12,24.7)(13,26.2)(14,22.7)(15,34.2)(16,36.1)(17,30.0)(18,31.0)(19,26.2)(20,23.1)(21,18.5)(22,15.9)(23,10.9)};
+\addplot coordinates {(0,3.8)(1,1.9)(2,2.3)(3,2.0)(4,3.3)(5,4.6)(6,5.0)(7,5.3)(8,5.4)(9,7.2)(10,9.9)(11,9.7)(12,7.5)(13,7.5)(14,7.5)(15,8.1)(16,7.9)(17,7.4)(18,8.0)(19,7.7)(20,7.4)(21,7.3)(22,6.9)(23,6.1)};
+\legend{Stored,Training sample}
+\end{axis}\end{tikzpicture}
+\caption{Distributions of the final data set. Feed: the 93\,700 stop-time updates of one TripUpdates snapshot (5 December, 12:12); Stored in (a): all 496\,277 occurred events; Stored in (b) and (c): the 440\,130 events without metro and ferry; Training: the 149\,909-row sample. Ferry (below 0.05\%) is not drawn.}
+\end{figure}
+
+\textbf{Vehicle types are balanced.} Buses fall from 71\% of the feed rows to 31\% of the training sample; HÉV rises from 0.8\% to 17.2\%, trolleybus from 6.8\% to 24.0\% and tram from 16.8\% to 27.7\%. Metro (3.3\% of the feed, 11.3\% of the stored events) is excluded.
+\textbf{Time coverage is the weak point.} The usable events come from five days: Friday 13 Nov (36\%), Saturday 14 Nov (1\%, 4\,866 events), Thursday 3 Dec (23\%), Friday 4 Dec (32\%) and Saturday 5 Dec until 11:30 (9\%). Weekends are 10\% of the data and no Sunday was collected. Every hour of the day is covered, but nights are thin (00--03\,h: 2.4\% of the events) and 15--18\,h hold 30\%; the sampler flattens this profile, as panel (c) shows.
+\textbf{The target is right-skewed.} Stored delay: median 72\,s, mean 129\,s, 90th percentile 309\,s; 42\% of the events are within $\pm$60\,s, 55\% are more than 60\,s late and 3\% more than 60\,s early. The training sample is less skewed (median 64\,s, mean 108\,s, 90th percentile 254\,s; 46\% within $\pm$60\,s), probably because the sampler caps the busy afternoon cells.
+
+\section{The model}\label{sec:model}
+\textbf{Task and features.} Regression of the delay of one stop event (reported event time minus scheduled time, Section~4); the ground truth of a row is that single value, not an average over the trip or the line. The features are known before the stop: line and stop (one-hot; the 400 most frequent stops of the training part, others $\to$ ``other''), stop sequence, vehicle type, Budapest-local hour and weekday (sine/cosine), weekend, month and peak-hour flags, and hourly weather (no weather overlapped the collected days, so no run used it). Metro and ferry are excluded because their delay is always 0.
+
+\textbf{Models and baselines.} \emph{ExtraTrees}: 80 trees, depth 18, min.\ leaf 10, squared-error criterion. \emph{XGBoost}: absolute-error objective, depth 8, learning rate 0.03, at most 1\,500 rounds, stops after 50 rounds without improvement. \emph{DNN} (PyTorch): 512-256-128 ReLU layers, dropout 0.3, Huber loss ($\delta=100$\,s), AdamW (learning rate $5\cdot10^{-4}$, weight decay $10^{-3}$), batch 512, at most 60 epochs, stops after 10 epochs without improvement and restores the best epoch. \emph{Baselines}: each validation row is predicted with the mean (\emph{line mean}) or the median (\emph{line median}) of the delays of its own line in the training part, so only that line's observations enter; a line without training rows (0.4\% of the rows when trips are grouped) falls back to all training rows.
+
+\textbf{Protocol.} 4-fold cross-validation, one run: each fold trains on 75\% of the 149\,909 rows and validates on the other 25\% (about 37\,500 rows). \emph{Grouped by trip} keeps all stops of one trip on the same side; \emph{plain} assigns rows at random. The stop vocabulary, encoder, scaler, weights and baselines are fitted on the training part only. XGBoost and the DNN stop early on the MAE of the validation fold, which therefore also chooses their stopping point and makes their figures slightly optimistic. The DNN's loss and MAE on both parts are logged after every epoch and saved (Figure~\ref{fig:curves}).
+
+\begin{center}\small\setlength{\tabcolsep}{5pt}\begin{tabular}{lccccc}
+\toprule
+MAE (s), mean $\pm$ sd over 4 folds & Line mean & Line median & ExtraTrees & XGBoost & DNN\\\midrule
+\textbf{Grouped by trip} & $104.5\pm3.3$ & $96.9\pm3.6$ & $100.4\pm2.9$ & $\mathbf{86.9\pm3.0}$ & $87.7\pm3.0$\\
+Plain (rows at random) & $103.1\pm0.4$ & $95.8\pm0.5$ & $99.7\pm0.1$ & $84.1\pm0.4$ & $\mathbf{81.1\pm0.2}$\\\bottomrule
+\end{tabular}\end{center}
+
+\textbf{Results.} The grouped result is the one to quote. XGBoost and the DNN beat the line median in all four folds, by 10.0\,s (95\% interval 7.0--13.0\,s, Nadeau--Bengio corrected) and 9.2\,s (6.2--12.2\,s), about 10\%; $R^2$ is 0.15 for both. XGBoost is 0.7--0.9\,s better than the DNN in every grouped fold. ExtraTrees, which minimises squared error, is worse than the line median in every fold, and the line mean is weaker than the line median for this right-skewed target. The plain protocol is optimistic: the other stops of a validated trip are in the training part, so the DNN's validation error kept falling up to the 60-epoch cap (best epoch 59--60, against 17--24 when trips are grouped; Figure~\ref{fig:curves}) and the DNN ends 3.0\,s ahead of XGBoost. XGBoost reached its 1\,500-round cap in every fold while still improving (by about 0.2\,s over the last 250 rounds of the grouped folds). Even grouped folds are not forward-looking, because other trips of the same day are in training, so the error on a new day will be higher.
+
+\begin{figure}[ht]\centering
+\begin{minipage}{0.49\linewidth}
+\begin{tikzpicture}\begin{axis}[width=\linewidth,height=3.6cm,title={(a) Huber loss, grouped (units of 100\,s)},xlabel={epoch},tick label style={font=\scriptsize},label style={font=\scriptsize},title style={font=\small},legend style={font=\scriptsize,draw=none,fill=none},legend columns=2,ymax=0.67,ymajorgrids,legend pos=north east]
+\addplot[blue,thick] coordinates {(1,0.573) (2,0.560) (3,0.551) (4,0.541) (5,0.530) (6,0.517) (7,0.510) (8,0.504) (9,0.499) (10,0.493) (11,0.490) (12,0.488) (13,0.484) (14,0.486) (15,0.476) (16,0.476) (17,0.475) (18,0.470) (19,0.467) (20,0.469) (21,0.464) (22,0.458) (23,0.460) (24,0.454) (25,0.457) (26,0.450) (27,0.448)};
+\addplot[red,thick] coordinates {(1,0.623) (2,0.613) (3,0.604) (4,0.596) (5,0.585) (6,0.578) (7,0.576) (8,0.572) (9,0.572) (10,0.570) (11,0.568) (12,0.569) (13,0.568) (14,0.572) (15,0.568) (16,0.569) (17,0.567) (18,0.569) (19,0.568) (20,0.569) (21,0.570) (22,0.568) (23,0.568) (24,0.569) (25,0.571) (26,0.569) (27,0.570)};
+\draw[gray,dashed] (axis cs:17,0.44) -- (axis cs:17,0.60);
+\legend{Train,Validation}
+\end{axis}\end{tikzpicture}\end{minipage}\hfill
+\begin{minipage}{0.49\linewidth}
+\begin{tikzpicture}\begin{axis}[width=\linewidth,height=3.6cm,title={(b) MAE (seconds)},xlabel={epoch},tick label style={font=\scriptsize},label style={font=\scriptsize},title style={font=\small},legend style={font=\tiny,draw=none,fill=none},ymajorgrids,legend pos=north east]
+\addplot[blue,thick] coordinates {(1,90.366) (2,89.579) (3,87.977) (4,87.333) (5,85.415) (6,84.037) (7,83.144) (8,82.518) (9,81.979) (10,81.272) (11,80.606) (12,80.256) (13,79.918) (14,79.947) (15,78.957) (16,79.050) (17,78.817) (18,78.401) (19,77.820) (20,77.932) (21,77.517) (22,76.654) (23,76.882) (24,76.118) (25,76.459) (26,75.636) (27,75.300)};
+\addplot[red,thick] coordinates {(1,95.898) (2,95.687) (3,94.060) (4,93.758) (5,91.833) (6,91.293) (7,90.900) (8,90.540) (9,90.722) (10,90.443) (11,89.914) (12,89.941) (13,89.928) (14,90.097) (15,90.015) (16,90.317) (17,89.785) (18,90.272) (19,89.962) (20,89.936) (21,90.324) (22,89.983) (23,89.824) (24,89.994) (25,90.100) (26,89.968) (27,90.070)};
+\addplot[red,dashed] coordinates {(1,92.829) (2,91.335) (3,90.374) (4,89.697) (5,88.970) (6,87.821) (7,86.713) (8,86.246) (9,85.688) (10,85.439) (11,85.394) (12,84.845) (13,84.641) (14,84.496) (15,84.267) (16,84.083) (17,84.141) (18,83.875) (19,83.720) (20,83.542) (21,83.456) (22,83.397) (23,83.295) (24,83.575) (25,83.413) (26,83.211) (27,83.089) (28,82.790) (29,83.004) (30,82.732) (31,82.794) (32,82.720) (33,82.776) (34,82.648) (35,82.710) (36,82.539) (37,82.407) (38,82.325) (39,82.163) (40,82.181) (41,82.191) (42,82.116) (43,82.122) (44,82.134) (45,81.845) (46,82.164) (47,81.877) (48,81.932) (49,82.020) (50,81.818) (51,81.592) (52,81.710) (53,81.707) (54,81.715) (55,81.610) (56,81.647) (57,81.567) (58,81.417) (59,81.385) (60,81.382)};
+\legend{Train (grouped),Validation (grouped),Validation (plain)}
+\end{axis}\end{tikzpicture}\end{minipage}
+\caption{DNN learning curves of fold 1, scored on the whole training part and validation fold after every epoch. Grouped by trip: stopped after epoch 27, best epoch 17 (vertical line in (a)) restored. Plain: no early stop within 60 epochs.}\label{fig:curves}
+\end{figure}
+
+\textbf{Training and test composition.} Random folds are representative: in every fold the training part and the validation fold have the same shares of vehicle types and hours as the sample to within 2.8 and 1.0 percentage points (grouped) or 1.0 and 0.4 points (plain). The served model is trained on a chronological split of the same sample, whose windows differ strongly because they cover different parts of the collection days:
+\begin{center}\footnotesize\setlength{\tabcolsep}{4pt}\begin{tabular}{lcccc}
+\toprule
+ & Sample (= CV folds) & Chron.\ train (64\%) & Chron.\ valid.\ (16\%) & Chron.\ test (20\%)\\\midrule
+Period & 13 Nov--5 Dec & 13 Nov--4 Dec 10:23 & 4 Dec 10:23--20:00 & 4 Dec 20:00--5 Dec\\
+Rows & 149\,909 & 95\,941 & 23\,986 & 29\,982\\
+Tram / bus (\%) & 27.7 / 31.2 & 27.5 / 31.1 & 27.6 / 27.6 & 28.4 / 34.2\\
+Trolleybus / HÉV (\%) & 24.0 / 17.2 & 23.8 / 17.7 & 26.6 / 18.2 & 22.7 / 14.7\\
+00--07 / 08--15 / 16--23\,h (\%) & 18.9 / 41.9 / 39.2 & 17.8 / 40.4 / 41.8 & 0.0 / 60.1 / 39.9 & 37.4 / 32.1 / 30.5\\\bottomrule
+\end{tabular}\end{center}
+
+\textbf{Single predictions and the served model.} The MAE is the average absolute difference between the predicted and the true delay of one stop event, and a few large misses raise it. In the grouped run half of the XGBoost and DNN predictions are within 48\,s of the true delay (line median: 54\,s), 58\% within $\pm$60\,s (54\%), one in ten is off by more than 175--181\,s (194\,s) and one in a hundred by more than 660\,s (791\,s); both models predict on average 23--24\,s too low. The gain over the line median is largest for trams (96 against 112\,s) and trolleybuses (98--99 against 111\,s), smaller for HÉV (39--40 against 45\,s) and buses (96--97 against 101\,s), and largest in the afternoon peak (16--17\,h: 108--114 against 133--138\,s). The endpoint serves \textbf{XGBoost}, the best model of the grouped cross-validation, trained with \code{scripts.train\_model} on the chronological split above: its test MAE is 78.6\,s against 83.7\,s (line median) and 94.2\,s (line mean). On that split the DNN had the lower validation MAE (97.8 against 101.1\,s) but the higher test MAE (79.9\,s). The test window covers Friday evening and Saturday until 11:30, where delays vary less (line-median MAE 83.7 against 96.9\,s in the folds), so its MAE is not comparable with the cross-validation. \textbf{Limitations:} $R^2$ is only 0.15; there are no state features (the delay already accumulated on the trip, probably the strongest predictor); and five days with one partial weekend are too few for weekday and weekend patterns.
+
+\section{User interface and functions}
+After \code{docker compose up -d} the dashboard runs at \code{http://localhost:5173}; the BKK key is set in \code{.env} on the backend, and the collector then fills the database. A sidebar opens six pages; the header shows the date and whether real-time data is arriving (``Realtime active'' or ``Awaiting feed''). The pages refresh themselves (vehicles every 15\,s, statistics every 30\,s, routes, stops, weather and model status every 5\,min), all times are Budapest local time, and every number comes from stored observations; an empty state says so instead of showing placeholder values.
+\begin{itemize}
+\item \textbf{Overview} (start page). Four cards: vehicles on the move (vehicles with a position in the last 2 minutes), average delay and share of delayed services over the last 30 days, and the number of delay observations. Below them a live map preview (\emph{Explore map}), \emph{Lines to watch} (the five lines with the highest average delay and their observation counts; \emph{View all} opens Analytics), the collection status with the latest vehicle timestamp, and the current Budapest temperature. A banner warns when the API is unreachable or the BKK key is missing.
+\item \textbf{Live Map.} OpenStreetMap map of Budapest with every GTFS stop and the latest position of each vehicle seen in the last 10 minutes, coloured by vehicle type. Choose a line in \emph{Filter by line} or a type in \emph{Vehicle type}; clicking a vehicle shows its line, type, vehicle and trip id, the time of the position and its delay, or ``Delay unavailable'' when the trip is not in the stored sample. Metro never appears, because BKK's position feed contains no metro vehicles.
+\item \textbf{Analytics.} A filter bar sets the date range (last 7, 30 or 90 days, or all data), a line (search box), the vehicle type, the day of the week and average or median. Four cards summarise the selection (observed lines, delay records, highest line delay, its median). The bar chart ranks the 12 lines with the highest delay; clicking a bar opens a table of that line's 100 most recent stored events (time, stop, trip, delay). A line chart shows the daily trend. Every value is shown with its number of observations.
+\item \textbf{Heatmaps.} The same filter bar drives three views: delay by line (14 lines, bar length and $n$), delay by stop on a map (marker colour: delayed, on time or early by the $\pm$60\,s rule; marker size: number of observations; the six most delayed stops listed), and a 24-hour chart of delay by local hour (hovering shows the value and $n$).
+\item \textbf{Predictions.} A badge shows whether a validated model is published (``Model evaluated'' or ``Model not ready''). To get an estimate, choose a line (metro and ferry are not offered), optionally a stop, and a time, then press \emph{Estimate delay}: the result shows the estimated delay in minutes, the temperature used, the model version and the time of issue. The button stays disabled while no validated model exists.
+\item \textbf{Data Sources.} BKK key status (the key itself is never shown), the time of the latest vehicle position, the most recent collection runs with status and record count, the Open-Meteo variables, and the required attributions.
+\end{itemize}
+
+\section{Data sources and attribution}
+\begin{tabular}{@{}lp{11.2cm}@{}}
+\toprule
+BKK OpenData, GTFS & Static schedule (routes, stops, trips, stop times, calendar). \emph{Data source: BKK Zrt., CC BY 4.0.} \url{https://opendata.bkk.hu/}\\
+BKK OpenData, GTFS-Realtime & \code{VehiclePositions.pb}, \code{TripUpdates.pb}; API key used server-side only.\\
+Open-Meteo & Current and hourly historical weather for Budapest. \emph{Weather data by Open-Meteo.} \url{https://open-meteo.com/en/terms}\\
+OpenStreetMap & Map tiles; \copyright{} OpenStreetMap contributors.\\
+\bottomrule
+\end{tabular}
+
+\section{Limitations and future work}
+\textbf{Limitations.}
+\begin{itemize}
+\item \emph{Data:} five collection days (13--14 Nov, 3--5 Dec) with two Saturdays, one of them partial, and no Sunday; nights are thin because collection stops when the host sleeps. Realtime history cannot be back-filled, and no weather overlapped the collected days.
+\item \emph{Sampling:} buses are sampled at 15\% and trolleybuses at 50\%, so counts are comparable between hours and dates but are not network totals; metro and ferry carry no delay information (always 0).
+\item \emph{Engineering:} event data are kept 30 days; the PostgreSQL-specific code is verified on the live database, not in CI; the frontend runs as a development server.
+\end{itemize}
+\textbf{Future work.} Collect for 3--4 weeks with matching weather and retrain; add state features (the delay at the previous stops of the trip); evaluate on unseen days (leave-one-day-out); gate publishing on the line median; add PostgreSQL integration tests, a production frontend build and BKK Alerts.
+\end{document}

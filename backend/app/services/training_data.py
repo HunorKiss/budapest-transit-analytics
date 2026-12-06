@@ -7,7 +7,7 @@ from collections.abc import Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import String, cast, func, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -38,13 +38,20 @@ def plan_cell_quotas(cell_counts: Mapping[Cell, int], max_rows: int, cell_cap: i
 
 
 def _usable_filters(settings: Settings, since_local_date: date) -> list:
-    return [
+    filters = [
         DelayEvent.occurred.is_(True),
         DelayEvent.delay_seconds.is_not(None),
         DelayEvent.delay_seconds >= settings.delay_min_seconds,
         DelayEvent.delay_seconds <= settings.delay_max_seconds,
         DelayEvent.local_date >= since_local_date,
     ]
+    excluded = settings.excluded_vehicle_type_set
+    if excluded:
+        # NULL must stay usable: "vehicle_type NOT IN (...)" alone would drop NULL rows.
+        filters.append(
+            or_(DelayEvent.vehicle_type.is_(None), DelayEvent.vehicle_type.not_in(excluded))
+        )
+    return filters
 
 
 def _order_expression(db: Session):
@@ -63,7 +70,8 @@ def sample_training_rows(
 ) -> tuple[Iterator[dict], dict]:
     """Return (row iterator, summary). Counts and quotas are computed up front.
 
-    Rows are only occurred, non-null, in-bounds events. The iterator streams cell by cell;
+    Rows are only occurred, non-null, in-bounds events of vehicle types that are not in
+    ``TRAIN_EXCLUDED_VEHICLE_TYPES``. Excluded types take no part in the quota budget. The iterator streams cell by cell;
     chronological ordering and the train/validation split happen later in ``train_rows``.
     """
     settings = settings or get_settings()
@@ -82,7 +90,19 @@ def sample_training_rows(
     )
     cell_counts = {(row[0], row[1], row[2]): row[3] for row in grouped}
     quotas = plan_cell_quotas(cell_counts, settings.train_max_rows, settings.train_cell_cap)
+    excluded = settings.excluded_vehicle_type_set
+    excluded_rows = (
+        db.scalar(
+            select(func.count()).where(
+                *_usable_filters(settings, since)[:-1], DelayEvent.vehicle_type.in_(excluded)
+            )
+        )
+        if excluded
+        else 0
+    )
     summary = {
+        "excluded_vehicle_types": sorted(excluded),
+        "excluded_rows": int(excluded_rows or 0),
         "cells": len(quotas),
         "available_cells": len(cell_counts),
         "available_rows": sum(cell_counts.values()),
@@ -105,6 +125,8 @@ def sample_training_rows(
             )
             statement = (
                 select(
+                    DelayEvent.service_date,
+                    DelayEvent.trip_id,
                     DelayEvent.route_id,
                     DelayEvent.stop_id,
                     DelayEvent.stop_sequence,
@@ -126,6 +148,9 @@ def sample_training_rows(
                 if isinstance(observed_at, str):  # SQLite returns coalesce() as text
                     observed_at = datetime.fromisoformat(observed_at)
                 yield {
+                    # trip identity lets cross-validation keep one trip's stops together
+                    "service_date": record.service_date,
+                    "trip_id": record.trip_id,
                     "route_id": record.route_id,
                     "stop_id": record.stop_id,
                     "stop_sequence": record.stop_sequence,

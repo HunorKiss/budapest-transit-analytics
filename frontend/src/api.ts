@@ -57,6 +57,7 @@ export const api = {
       observations_required: number
       collected_observations: number
       version?: string
+      excluded_vehicle_types?: number[]
       metrics?: Record<string, unknown>
     }>('/predictions/model-status'),
   prediction: (routeId: string, stopId: string, at: string) => {
